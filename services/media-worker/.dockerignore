@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+browser_sessions/
+.venv/
+venv/

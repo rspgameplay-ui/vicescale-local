@@ -1,0 +1,48 @@
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+celery==5.4.0
+redis==6.2.0
+pydantic>=2.9.2,<3
+pydantic-settings>=2.5.2,<3
+httpx>=0.27.2
+python-dotenv==1.0.1
+
+# Ingestão
+# Sem fixar versão exata: o YouTube muda formatos com frequência e o yt-dlp
+# lança patches constantes para acompanhar — travar a versão quebra downloads.
+yt-dlp>=2025.1.1
+
+# Transcrição
+faster-whisper==1.0.3
+
+# Visão computacional / Face tracking
+mediapipe==0.10.14
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+
+# Clonagem de voz / TTS
+# kokoro-onnx não entra aqui: exige numpy>=2.0.2, que conflita com
+# mediapipe/TTS (numpy 1.26.4). XTTS-v2 (primário) + edge-tts (fallback)
+# já cobrem o pipeline sem APIs pagas. Para habilitar o fallback kokoro,
+# instale `kokoro-onnx` + `soundfile` em um ambiente Python separado.
+TTS==0.22.0
+edge-tts==6.1.12
+
+# Imagem / Thumbnails (usado no módulo 8, Fase 2)
+Pillow==10.4.0
+
+# Automação de navegador (módulo 8)
+playwright==1.47.0
+
+# Cliente Supabase (upload/download de storage e queries de b_roll/voice_profiles)
+# >=2.18: versões antigas rejeitam as chaves novas "sb_secret_..." com
+# "Invalid API key" (validação por regex de JWT).
+supabase>=2.18.0
+
+# Separação de fontes voz x jogo (ducking no audio_master.py). Usa o torch já
+# instalado pelo TTS; o áudio é lido/gravado via FFmpeg, sem torchaudio IO.
+demucs==4.0.1
+
+# CUDA 12 para o faster-whisper (CTranslate2) usar a RTX. O torch traz só CUDA 13.
+nvidia-cublas-cu12
+nvidia-cudnn-cu12==9.*

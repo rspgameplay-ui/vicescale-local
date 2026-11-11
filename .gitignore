@@ -1,0 +1,36 @@
+# Segredos locais
+.env
+.env.local
+*.env
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Supabase local
+supabase/.branches
+supabase/.temp
+
+# Sessões logadas das redes sociais (equivalem a senhas)
+services/media-worker/browser_sessions/
+
+# Mídia temporária / artefatos de render
+services/media-worker/tmp/
+*.mp4
+*.wav
+*.ass
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build/cache
+*.tsbuildinfo
+*.log

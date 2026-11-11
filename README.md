@@ -1,0 +1,421 @@
+# ViceScale Local
+
+Uma plataforma **local e 100% open-source** para criar, cortar, dublar, legendar, agendar e publicar vídeos curtos virais no formato 9:16 (YouTube Shorts, TikTok e Instagram Reels). A ideia é parecida com OpusClip e ViceScale, mas sem nenhuma API paga: toda a IA roda na sua máquina (Whisper, Ollama, XTTS, MediaPipe, Demucs, FFmpeg).
+
+O nicho atual é **GTA 6** (cortes de trailers, reacts, notícias, gameplay), mas o motor funciona com qualquer vídeo.
+
+> **Para um novo Claude/dev:** leia este README inteiro e depois o [`CLAUDE.md`](./CLAUDE.md). Ele traz as regras de arquitetura, que são **inegociáveis**: nada de API paga, nada de processamento pesado em Edge Function e nada de placeholder ou mock.
+
+---
+
+## Sumário
+
+1. [O que a aplicação faz](#1-o-que-a-aplicação-faz)
+2. [Arquitetura](#2-arquitetura)
+3. [Estrutura de pastas](#3-estrutura-de-pastas)
+4. [Fluxo de um job, de ponta a ponta](#4-fluxo-de-um-job-de-ponta-a-ponta)
+5. [Media Worker: módulos](#5-media-worker-módulos)
+6. [Banco de dados (Supabase)](#6-banco-de-dados-supabase)
+7. [Edge Functions](#7-edge-functions)
+8. [API do Media Worker](#8-api-do-media-worker)
+9. [Tarefas agendadas e automações](#9-tarefas-agendadas-e-automações)
+10. [Frontend (painel)](#10-frontend-painel)
+11. [MCP: controlar o ViceScale pelo Claude](#11-mcp-controlar-o-vicescale-pelo-claude)
+12. [Instalação do zero](#12-instalação-do-zero)
+13. [Uso no dia a dia](#13-uso-no-dia-a-dia)
+14. [Scripts PowerShell](#14-scripts-powershell)
+15. [Variáveis de ambiente](#15-variáveis-de-ambiente)
+16. [Decisões técnicas e porquês](#16-decisões-técnicas-e-porquês)
+17. [Problemas comuns](#17-problemas-comuns)
+18. [Estado atual e próximos passos](#18-estado-atual-e-próximos-passos)
+
+---
+
+## 1. O que a aplicação faz
+
+| Recurso | Descrição |
+|---|---|
+| **Auto-Clipper (cortes virais)** | Recebe um link (YouTube, TikTok, Twitch, Kick, Instagram), baixa, transcreve palavra por palavra, deixa a IA local escolher os melhores trechos (de 1 a 8 cortes de 30 a 90s, cada um com *viral score*, título, descrição e gancho) e renderiza cada corte em 1080x1920 com legenda dinâmica. Também tem o modo **long** (vídeo de 8 a 10 min montado a partir de blocos). |
+| **Layouts** | `smart_face_crop` (reenquadra seguindo o rosto), `split_screen` (vídeo em cima e B-Roll hipnótico embaixo, com a legenda na divisória) e `faceless_broll` (gameplay + narração). |
+| **Dublagem PT-BR** | Transcreve, traduz com o LLM local e dubla clonando a voz original (XTTS-v2). |
+| **Faceless & Voz** | A IA escreve o roteiro a partir de um tema, narra (com voz clonada ou neural) e monta tudo sobre gameplay com zoom lento, música e ducking. |
+| **Multiplicador** | Cria de 2 a 20 variações de um corte (headline e template diferentes) para testes A/B. |
+| **Editor** | Ajusta início/fim, gancho, template, layout e palavras da legenda, re-renderiza e baixa o MP4. O progresso aparece em tempo real. |
+| **Templates de legenda** | `hormozi_pink`, `gta_vice_city`, `mrbeast_yellow`, `gta_green_money` e `minimal_clean`, com banner de gancho e barra de progresso. |
+| **Engenharia de retenção** | Gancho limpo, corte de silêncios e hesitações, quebras de padrão e áudio de estúdio (separação de voz e jogo com Demucs, ducking, -14 LUFS). |
+| **ViceScrap** | Busca vídeos em alta (YouTube por texto ou canal, TikTok e Instagram por perfil), ordena por views e importa para a Biblioteca de B-Roll ou baixa para o PC. |
+| **ViceRepost** | Reposta vídeos em alta já em 9:16, com legenda traduzida pela IA e **crédito automático ao autor**. Tem regras automáticas verificadas a cada 2h. O uso pretendido é com permissão do autor. |
+| **Biblioteca B-Roll** | Upload por categoria (GTA 6, Subway Surfers, Minecraft, Satisfying, Other). Cada corte sorteia um vídeo e um trecho. |
+| **Publicações** | Agenda em lote (N por dia numa janela de horário), mostra um calendário e publica via Playwright (navegador logado) ou monta um **Pacote da semana** para programar à mão no YouTube Studio (modo atual: `AUTO_PUBLISH=0`). Aceita várias contas por rede. |
+| **Thumbnails** | Escolhe o frame de maior expressão facial (MediaPipe Face Mesh), realça e desenha o hook com Pillow. |
+| **Agendador automático** | Todo corte pronto entra sozinho na agenda do YouTube Shorts: 5 por dia entre 10h e 22h. |
+| **MCP** | Dá para operar tudo pelo chat do Claude: "gera 5 cortes desse link", "agenda 3 por dia". |
+
+---
+
+## 2. Arquitetura
+
+```
+┌──────────────────────┐       ┌──────────────────────────────────┐
+│  Frontend Next.js    │──────▶│  Supabase (NUVEM)                │
+│  localhost:3000      │◀──────│  projeto ref: wblbozrbadttjosxgbzk│
+│  (apps/web)          │Realtime│  • Postgres (tabelas + RLS)      │
+└─────────┬────────────┘       │  • Storage (6 buckets)           │
+          │ /api/worker/*      │  • Edge Functions (Deno):        │
+          │ (proxy)            │      dispatch-job, worker-webhook│
+          ▼                    └──────┬─────────────────▲─────────┘
+┌──────────────────────────────┐      │ HTTP (via ngrok)│ webhook de progresso
+│ Media Worker (Docker local)  │◀─────┘                 │
+│  FastAPI :8000  ──▶ Redis ──▶ Celery worker (+beat) ──┘
+│                               • yt-dlp, faster-whisper (GPU)
+│                               • Ollama (qwen2.5:3b)  :11434
+│                               • MediaPipe/OpenCV, XTTS-v2, Demucs
+│                               • FFmpeg (NVENC na RTX)
+│                               • Playwright (publicação)
+└──────────────────────────────┘
+```
+
+- **O Supabase fica na nuvem** (projeto "gerador gta6", ref `wblbozrbadttjosxgbzk`). Ele não roda localmente, apesar de o `.env.example` trazer valores de `supabase start`.
+- **O worker roda no PC** (Windows 11, RTX 3050 com 4 GB de VRAM, Docker Desktop + WSL2). A Edge Function alcança o worker por um **túnel ngrok com domínio fixo**: `pointy-rehab-expansion.ngrok-free.dev` (definido em `ViceScale.ps1` e no secret `MEDIA_WORKER_URL`).
+- **Regra de ouro:** as Edge Functions só validam, gravam no banco e enfileiram. Todo o processamento pesado acontece no worker.
+
+---
+
+## 3. Estrutura de pastas
+
+```
+.
+├── CLAUDE.md                     # Regras de arquitetura (leia!)
+├── README.md                     # Este arquivo
+├── docker-compose.yml            # redis, ollama, media-worker-api, media-worker-celery
+├── .env.example                  # Modelo das variáveis (o .env real NÃO vai pro git)
+├── .mcp.json                     # Registra o servidor MCP "vicescale" no Claude Code
+├── Abrir ViceScale.bat           # Atalho de 1 clique -> ViceScale.ps1
+├── ViceScale.ps1                 # Sobe tudo: Docker, containers, ngrok, frontend, agendador
+├── iniciar-frontend.ps1          # Roda o Next a partir de um espelho em C:\ViceScale\web
+├── rebuild-worker.ps1            # Copia o worker para C: e reconstrói a imagem
+├── publicar-supabase.ps1         # Deploy das Edge Functions
+├── conectar-redes.ps1            # Login nas redes (salva sessão do navegador)
+├── manutencao.ps1                # Limpa imagens/temp e compacta o disco do Docker
+├── scripts/
+│   └── agendar_automatico.py     # Agendador 5/dia (rodado a partir de C:\ViceScale)
+├── apps/web/                     # Frontend Next.js 14 (App Router)
+│   └── src/
+│       ├── app/                  # Páginas (ver seção 10) + api/health + api/worker proxy
+│       ├── components/           # dashboard/*, studio/*, ui/* (shadcn)
+│       ├── hooks/                # use-realtime-clips, use-accounts
+│       ├── lib/                  # supabase client/server, dispatch, templates, presets, upload
+│       └── types/database.ts     # Tipos das tabelas
+├── supabase/
+│   ├── config.toml
+│   ├── migrations/               # 6 migrations (schema, RLS, publishing, metadata, reels, account)
+│   └── functions/
+│       ├── dispatch-job/         # Cria registros e chama o worker
+│       └── worker-webhook/       # Recebe progresso e grava em viral_clips
+└── services/
+    ├── media-worker/             # Python 3 + FastAPI + Celery
+    │   ├── main.py               # Rotas HTTP
+    │   ├── celery_app.py         # Celery + beat schedule
+    │   ├── tasks.py              # Pipelines (auto_clipper, faceless, dubbing, rerender...)
+    │   ├── publisher_tasks.py    # Publicação agendada
+    │   ├── config.py             # Settings (pydantic-settings)
+    │   ├── supabase_client.py    # Storage/DB via service role
+    │   ├── webhook_client.py     # report_progress() -> worker-webhook
+    │   ├── modules/              # Módulos 1–8 + extras (seção 5)
+    │   ├── scripts/login_social.py
+    │   ├── Dockerfile
+    │   └── requirements.txt
+    └── mcp/
+        ├── vicescale_mcp.py      # Servidor MCP (stdio)
+        └── README.md
+```
+
+**Fora do repositório**, na máquina original, fica a pasta `C:\ViceScale\`:
+
+| Pasta | O que guarda |
+|---|---|
+| `web\` | Espelho do frontend com o `node_modules`, porque o Google Drive corrompe essa pasta |
+| `build\media-worker\` | Contexto de build do Docker |
+| `deploy\` | Cópia do `supabase/` usada pela CLI |
+| `browser_sessions\` | Sessões logadas das redes. **Trate como senha.** |
+| `broll_pack\` e `downloads\` | Vídeos baixados |
+| `config\repost_rules.json` | Regras do repost automático |
+| `mcp-venv\` | Python do MCP e do agendador |
+| `agendar_automatico.py` | Cópia de `scripts/agendar_automatico.py` |
+
+---
+
+## 4. Fluxo de um job, de ponta a ponta
+
+Exemplo: o usuário cola um link no Auto-Clipper.
+
+1. **Frontend** (`lib/dispatch.ts`) chama a Edge Function `dispatch-job` com `{ job_type: "auto_clipper", source_url, layout_mode, max_clips, clip_mode, subtitle_style, ... }`.
+2. **`dispatch-job`** valida o payload, cria `projects` e um `viral_clips` "semente" com status `queued`, e faz um `POST {MEDIA_WORKER_URL}/jobs/auto_clipper` com o header `x-worker-secret`.
+3. **FastAPI** (`main.py`) confere o segredo e enfileira `tasks.process_auto_clipper` no Celery/Redis.
+4. **Celery** executa o pipeline. A cada etapa, `webhook_client.report_progress()` avisa o `worker-webhook`, que grava status e `progress_pct` em `viral_clips`:
+   - `downloading` (5%): `downloader.py` com yt-dlp, gera MP4 e WAV 16kHz mono
+   - `transcribing` (20–35%): `transcriber.py` com faster-whisper, gera `transcript_word_json`
+   - `analyzing_ai` (45%): `viral_brain.py` pede ao Ollama, em JSON, os candidatos (início/fim, score, título, descrição, hook)
+   - para cada candidato, um `viral_clips` novo: `tracking_faces` → `rendering_ffmpeg` → `generating_thumb`
+     - `retention.py` corta silêncios e remapeia a legenda
+     - `face_tracker.py` calcula o crop 9:16 (ou o split-screen pega um B-Roll)
+     - `audio_master.py` faz Demucs, EQ, ducking e -14 LUFS
+     - `hardsubs.py` evita legendar por cima de legenda já queimada no vídeo
+     - `subtitle_engine.py` gera o `.ass` do template
+     - `video_composer.py` faz o FFmpeg `filter_complex` em 1080x1920 60fps (NVENC se disponível)
+     - `thumbnail_and_publisher.py` gera a capa
+   - upload para os buckets `rendered_clips` e `thumbnails`, depois `completed` (ou `failed` com `error_log`)
+5. **Supabase Realtime** transmite as mudanças de `viral_clips`, e o hook `use-realtime-clips` atualiza o Editor e o Dashboard na hora.
+6. **Agendador** (`scripts/agendar_automatico.py`) vê o corte `completed` sem post e cria um `scheduled_posts` no próximo horário livre.
+7. **Celery beat** (`dispatch_due_posts`, a cada 60s) publica os posts vencidos via Playwright quando `AUTO_PUBLISH=1`. Com `AUTO_PUBLISH=0`, o usuário gera o **Pacote da semana** (`/posts/pack`) e programa os vídeos no YouTube Studio.
+
+---
+
+## 5. Media Worker: módulos
+
+| Arquivo | Função |
+|---|---|
+| `modules/downloader.py` | **Módulo 1.** Baixa com yt-dlp na melhor qualidade MP4 e extrai WAV 16kHz mono. |
+| `modules/transcriber.py` | **Módulo 2.** faster-whisper word-level (`{word, start_ms, end_ms, probability}`). Usa CUDA quando houver, senão CPU int8. Também traduz. |
+| `modules/viral_brain.py` | **Módulo 3.** Ollama com `format: "json"`. Encontra cortes virais, planeja blocos do modo long, escreve roteiro faceless e traduz para a dublagem. Ajusta o `num_ctx` dinamicamente (o Ollama corta tudo acima de 4096 tokens sem avisar), limita o `num_predict` (modelos pequenos entram em loop em modo JSON) e tenta de novo uma vez. |
+| `modules/face_tracker.py` | **Módulo 4.** Detecção de rosto com MediaPipe, centro de massa ao longo do tempo e média móvel para tirar o tremor. Gera o `crop=w:h:x:y` dinâmico. |
+| `modules/voice_cloner.py` | **Módulo 5.** XTTS-v2 zero-shot (amostra de 6 a 10s), com fallback para edge-tts e kokoro-onnx. Tem uma allowlist de classes para o `torch>=2.6` (`weights_only`). |
+| `modules/subtitle_engine.py` | **Módulo 6.** Gera `.ass` com pop-in e destaque da palavra ativa no milissegundo exato, além dos 5 templates e do banner de gancho. |
+| `modules/video_composer.py` | **Módulo 7.** FFmpeg `filter_complex` para os 3 layouts, com barra de progresso e música com `sidechaincompress`. Testa o NVENC de verdade, codificando um frame. |
+| `modules/thumbnail_and_publisher.py` | **Módulo 8.** Thumbnail por expressão facial e publicação com Playwright (TikTok Studio, YouTube Studio, Instagram), com contexto persistente por conta. |
+| `modules/retention.py` | Gancho, corte de silêncios e hesitações via `select`/`aselect`, direção tela x rosto e mapa de retenção. |
+| `modules/audio_master.py` | Demucs (htdemucs) separa voz e jogo, a voz passa por cadeia de estúdio, o jogo recebe ducking por sidechain, e o loudness final fica em -14 LUFS com limiter em -1,5 dBTP. |
+| `modules/hardsubs.py` | Heurística sem OCR para detectar legenda já queimada no vídeo. |
+| `modules/scraper.py` | ViceScrap: busca e importação com yt-dlp. O Instagram usa os cookies da sessão salva. |
+| `modules/repost.py` | ViceRepost: 9:16 com fundo desfocado, legenda traduzida e crédito. As regras ficam em `/config/repost_rules.json`. |
+
+**Tasks Celery** (`tasks.py`, `publisher_tasks.py`): `process_auto_clipper`, `process_rerender_clip`, `process_faceless_generator`, `process_dubbing_translator`, `process_multiply_clip`, `import_to_broll`, `download_to_pc`, `build_broll_pack`, `repost_videos`, `run_repost_rules`, `build_post_pack`, `cleanup_temp_files`, `dispatch_due_posts` e `process_scheduled_post`.
+
+---
+
+## 6. Banco de dados (Supabase)
+
+Migrations em `supabase/migrations/` (aplicadas no projeto da nuvem):
+
+| Tabela | Conteúdo |
+|---|---|
+| `projects` | Um job do usuário (tipo `auto_clipper` / `faceless_generator` / `dubbing_translator`, status) |
+| `source_media` | Vídeo de origem baixado (URL, caminho no storage, duração) |
+| `b_roll_library` | Vídeos de fundo por categoria |
+| `voice_profiles` | Amostras de voz para clonagem (engine `xtts_v2` / `f5_tts` / `kokoro` / `edge_tts`) |
+| `viral_clips` | **Tabela central.** Cada corte, com status, `progress_pct`, início/fim, `viral_score`, `viral_reasoning`, título, descrição, `hook_text`, `transcript_word_json`, `segments_json`, layout, template, `output_storage_path`, thumbnail e `error_log`. **Publicada no Realtime.** |
+| `scheduled_posts` | Agenda de publicação (`clip_id`, `platform`, `account`, `caption`, `hashtags`, `scheduled_for`, `status`, `error_log`) |
+
+- **Status do clip:** `queued → downloading → transcribing → analyzing_ai → cloning_voice → tracking_faces → rendering_ffmpeg → generating_thumb → completed | failed`
+- **Plataformas:** `tiktok`, `youtube_shorts`, `instagram_reels` (a migration `facebook_reels` adiciona o Facebook)
+- **Buckets:** `raw_sources`, `b_rolls`, `voice_samples`, `music_library`, `rendered_clips`, `thumbnails`
+- **RLS:** policies em `20260102000000_rls_policies.sql`. O worker e o agendador usam a `service_role`.
+
+---
+
+## 7. Edge Functions
+
+| Function | Responsabilidade | Deploy |
+|---|---|---|
+| `dispatch-job` | Valida o payload (`auto_clipper`, `faceless_generator`, `dubbing_translator`, `rerender_clip`, `multiply_clip`), cria os registros e faz `POST` no worker | `--use-api` |
+| `worker-webhook` | Recebe `{clip_id, status, progress_pct, output_storage_path, error_log, ...}` com `x-worker-secret` e grava em `viral_clips` | `--no-verify-jwt --use-api` |
+
+Secrets necessários: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `WORKER_WEBHOOK_SECRET` e `MEDIA_WORKER_URL` (a URL do ngrok).
+
+---
+
+## 8. API do Media Worker
+
+Base: `http://127.0.0.1:8000`. Pelo frontend, o caminho é `/api/worker/*` (um proxy em `app/api/worker/[...path]/route.ts`). As rotas protegidas exigem o header `x-worker-secret`.
+
+| Método | Rota | Uso |
+|---|---|---|
+| GET | `/health` | Healthcheck |
+| POST | `/jobs/auto_clipper` | Cortes virais |
+| POST | `/jobs/faceless_generator` | Vídeo faceless |
+| POST | `/jobs/dubbing_translator` | Dublagem |
+| POST | `/jobs/rerender_clip` | Re-renderizar após edição |
+| POST | `/jobs/multiply_clip` | Variações de um corte |
+| POST | `/jobs/scheduled_post` | Publicar um post |
+| POST | `/uploads` | Upload de arquivos |
+| POST | `/scrap/search` · `/scrap/import` · `/scrap/download` | ViceScrap |
+| POST | `/library/pack` | Montar um pack de B-Roll a partir de buscas |
+| POST | `/repost/run` · GET/POST `/repost/auto` | ViceRepost manual e regras automáticas |
+| GET | `/accounts` | Contas logadas por rede |
+| POST | `/posts/pack` | Pacote da semana (gravado em `C:\ViceScale\downloads`) |
+
+---
+
+## 9. Tarefas agendadas e automações
+
+| O quê | Onde | Frequência |
+|---|---|---|
+| `dispatch_due_posts` | Celery beat (`celery_app.py`) | 60s |
+| `cleanup_temp_files` (temporários com mais de 24h) | Celery beat | 1h |
+| `run_repost_rules` | Celery beat | 2h |
+| Agendador 5/dia (YouTube Shorts, 10h–22h, ±7 min de variação, no mínimo 1h entre posts) | `scripts/agendar_automatico.py`, aberto pelo `ViceScale.ps1` | 2 min |
+
+O agendador lê o `.env` em `H:\Meu Drive\script video gta 6`, que está fixo no código. Se o projeto mudar de lugar, ajuste a constante `ROOT`.
+
+---
+
+## 10. Frontend (painel)
+
+Next.js 14 (App Router) + TypeScript + Tailwind + shadcn/ui + Lucide + Framer Motion. Visual dark (`#09090b`), bordas `zinc-800` e destaques rosa/magenta (`#ec4899`).
+
+| Rota | Tela |
+|---|---|
+| `/` | Dashboard: status dos serviços (Supabase, Ollama, Worker, FFmpeg) e cortes recentes |
+| `/templates` | Galeria dos templates de legenda |
+| `/studio/auto-clipper` | Cortes virais e dublagem PT-BR |
+| `/studio/faceless` | Faceless & Voz |
+| `/editor` | Editor de Cortes (player vertical, metadados, multiplicar, agendar) |
+| `/scrap` | ViceScrap |
+| `/repost` | ViceRepost |
+| `/library` | Biblioteca B-Roll |
+| `/publicacoes` | Calendário, agendamento em lote e Pacote da semana |
+| `/academy` | Guia de uso |
+
+Variáveis em `apps/web/.env.local` (modelo: `.env.local.example`): `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` e as do proxy do worker.
+
+---
+
+## 11. MCP: controlar o ViceScale pelo Claude
+
+O servidor `services/mcp/vicescale_mcp.py` (FastMCP via stdio) fica registrado em `.mcp.json`. Ferramentas:
+
+`status_servicos`, `listar_projetos`, `listar_cortes`, `gerar_cortes`, `multiplicar_corte`, `gerar_video_faceless`, `agendar_cortes`, `publicar_agora`, `listar_publicacoes`, `buscar_videos_em_alta`, `importar_para_broll`, `repostar`, `montar_pack_broll`, `baixar_para_pc`.
+
+As chaves vêm de `apps/web/.env.local` e `.env`. A instalação está em [`services/mcp/README.md`](./services/mcp/README.md). O `.mcp.json` usa caminhos absolutos da máquina original (`C:\ViceScale\mcp-venv` e `H:\Meu Drive\...`), então ajuste se clonar em outro lugar.
+
+---
+
+## 12. Instalação do zero
+
+**Pré-requisitos:** Windows 10/11, Docker Desktop (WSL2 + suporte a GPU NVIDIA), driver NVIDIA recente, Node.js 18+, Python 3.11+, Supabase CLI e ngrok (com conta e domínio estático grátis).
+
+```powershell
+# 1. Clonar (de preferência FORA do Google Drive)
+git clone https://github.com/rspgameplay-ui/vicescale-local.git C:\dev\vicescale
+cd C:\dev\vicescale
+
+# 2. Variáveis
+copy .env.example .env                                 # preencha SUPABASE_URL, SERVICE_ROLE_KEY, WORKER_WEBHOOK_SECRET...
+copy apps\web\.env.local.example apps\web\.env.local
+
+# 3. Supabase (nuvem): aplicar migrations e publicar functions
+supabase login
+supabase link --project-ref wblbozrbadttjosxgbzk
+supabase db push
+supabase secrets set SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... WORKER_WEBHOOK_SECRET=... MEDIA_WORKER_URL=https://SEU-DOMINIO.ngrok-free.dev
+supabase functions deploy dispatch-job --use-api
+supabase functions deploy worker-webhook --no-verify-jwt --use-api
+
+# 4. Worker (o build usa C:\ViceScale\build\media-worker — o rebuild-worker.ps1 copia)
+powershell -ExecutionPolicy Bypass -File .\rebuild-worker.ps1
+docker compose up -d
+docker exec vicescale_ollama ollama pull qwen2.5:3b
+curl.exe http://127.0.0.1:8000/health
+
+# 5. Túnel
+ngrok http 8000 --url=SEU-DOMINIO.ngrok-free.dev
+
+# 6. Frontend
+powershell -ExecutionPolicy Bypass -File .\iniciar-frontend.ps1   # http://localhost:3000
+
+# 7. (Opcional) MCP + agendador + login nas redes
+python -m venv C:\ViceScale\mcp-venv
+C:\ViceScale\mcp-venv\Scripts\python.exe -m pip install "mcp>=1.2,<2" httpx playwright
+copy scripts\agendar_automatico.py C:\ViceScale\
+powershell -ExecutionPolicy Bypass -File .\conectar-redes.ps1
+```
+
+Antes de subir, crie as pastas que o compose monta: `C:\ViceScale\{downloads,config,browser_sessions,broll_pack}`.
+
+Fora do Google Drive, os espelhos em `C:\ViceScale\web` e `build` deixam de ser necessários, mas os scripts continuam funcionando.
+
+Na primeira execução o worker baixa os modelos do Whisper (`medium`) e do XTTS-v2 (~3,5 GB no total), que ficam guardados nos volumes `model_cache` e `tts_models`. A imagem do worker tem cerca de 14 GB.
+
+---
+
+## 13. Uso no dia a dia
+
+1. Dois cliques em **`Abrir ViceScale.bat`**. Ele sobe o Docker, os containers, o ngrok (domínio fixo), o frontend e o agendador, e abre o `localhost:3000`.
+2. **Auto-Clipper:** cole o link, escolha o modo e o template e clique em *Gerar Cortes Virais*.
+3. Acompanhe no **Editor**, ajuste o que precisar e re-renderize.
+4. Os cortes prontos entram sozinhos na agenda (5 por dia). Em **Publicações**, gere o *Pacote da semana* e programe no YouTube Studio, ou ligue `AUTO_PUBLISH=1` para postar pelo navegador.
+5. Depois de mexer no Python, rode `rebuild-worker.ps1`. Uma vez por semana, ou se o C: encher, rode `manutencao.ps1`.
+
+---
+
+## 14. Scripts PowerShell
+
+| Script | O que faz |
+|---|---|
+| `ViceScale.ps1` / `Abrir ViceScale.bat` | Sobe tudo de forma idempotente (só inicia o que estiver parado) |
+| `iniciar-frontend.ps1` | Espelha `apps/web` em `C:\ViceScale\web` a cada 3s e roda o `npm run dev` |
+| `rebuild-worker.ps1` | `robocopy` do worker para `C:\ViceScale\build`, depois `docker compose up -d --build` e `prune` |
+| `publicar-supabase.ps1` | Login e deploy das 2 Edge Functions a partir de `C:\ViceScale\deploy` |
+| `conectar-redes.ps1` | Login no navegador (Playwright) por rede e conta (`-Conta canal2`) |
+| `manutencao.ps1` | `prune` de imagens e cache, temporários com mais de 24h, `fstrim` e compactação do `.vhdx` do Docker (precisa de admin) |
+
+---
+
+## 15. Variáveis de ambiente
+
+Veja [`.env.example`](./.env.example). As principais:
+
+| Variável | Padrão | Nota |
+|---|---|---|
+| `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | — | Projeto da nuvem. **Nunca commitar.** |
+| `WORKER_WEBHOOK_SECRET` | — | O mesmo valor no `.env` e nos secrets das Edge Functions |
+| `OLLAMA_MODEL` | `qwen2.5:3b` | O `llama3.1` (8B) foi morto por OOM nesta máquina |
+| `WHISPER_MODEL_SIZE` | `medium` | Mais rápido que `large-v3`, com boa precisão |
+| `WHISPER_DEVICE` / `WHISPER_COMPUTE_TYPE` | `auto` / `int8` | |
+| `TTS_ENGINE` | `xtts_v2` | Fallback para `EDGE_TTS_VOICE=pt-BR-AntonioNeural` |
+| `AUTO_PUBLISH` | `0` (no compose) | `1` publica pelo navegador |
+| `COQUI_TOS_AGREED` | `1` (no compose) | Sem isso, o XTTS trava num `input()` |
+
+---
+
+## 16. Decisões técnicas e porquês
+
+- **O projeto mora no Google Drive (`H:`)**, e o Drive (a) corrompe o `node_modules`, (b) não é visível para o Docker e (c) é lento ou fica desatualizado para o build. Por isso existem os espelhos em `C:\ViceScale\` e o código vai **dentro da imagem** (COPY), não por volume.
+- **Uma imagem só** (`vicescale-media-worker:latest`) para a API e para o Celery, o que economiza cerca de 14 GB.
+- **Celery com `--concurrency=1` e `--max-memory-per-child=3000000`:** cada processo carrega Whisper e XTTS, e o Ollama disputa a RAM. O processo é reciclado quando passa de 3 GB.
+- **Divisão da GPU (RTX 3050, 4 GB):** Whisper, Demucs e NVENC usam a GPU. O Ollama divide entre GPU e CPU sozinho, e o XTTS fica na CPU.
+- **`OLLAMA_KEEP_ALIVE=2m`** libera ~2 GB entre vídeos.
+- **ngrok com domínio fixo,** para não precisar trocar o `MEDIA_WORKER_URL` a cada reinício.
+- **Publicação manual por padrão** (`AUTO_PUBLISH=0`): o upload automatizado pelo navegador é frágil (mudanças de UI, captchas). O Pacote da semana + YouTube Studio é mais confiável.
+- **No Windows, use `127.0.0.1` em vez de `localhost`** (problema de IPv6 do Docker Desktop).
+
+---
+
+## 17. Problemas comuns
+
+| Sintoma | Causa / solução |
+|---|---|
+| "Media Worker" vermelho no dashboard | Os containers não subiram ou a porta 8000 está ocupada. `docker logs vicescale_media_worker_api` |
+| Job parado em `queued` | A Edge Function não alcança o worker. Confira o ngrok e o `MEDIA_WORKER_URL` |
+| "Nenhum b_roll encontrado" | Biblioteca B-Roll vazia para a categoria escolhida |
+| Ollama "signal: killed" / 500 | Falta de RAM. Use `qwen2.5:3b` ou aumente a memória em Docker Desktop → Resources |
+| "Sem sessão salva" / "Sessão expirou" | Rode `conectar-redes.ps1` para aquela rede |
+| XTTS demora muito na primeira vez | Está baixando o modelo (~2 GB). `docker logs vicescale_media_worker_celery` |
+| Vídeo não aparece no player | Bucket `rendered_clips` não está público ou o upload falhou. Veja o `error_log` no Editor |
+| C: cheio | `manutencao.ps1` |
+| Mudança no Python não teve efeito | Faltou rodar `rebuild-worker.ps1` (o código fica dentro da imagem) |
+
+---
+
+## 18. Estado atual e próximos passos
+
+**Pronto:**
+- Fases 1, 2 e 3 do `CLAUDE.md`: os 8 módulos, as Edge Functions e o frontend completo
+- Os extras: retenção, áudio master, hardsubs, ViceScrap, ViceRepost, multiplicador, contas múltiplas, MCP e agendador
+
+**Em uso:** nicho GTA 6, publicando no YouTube Shorts com 5 por dia. O TikTok está desativado por enquanto em `conectar-redes.ps1`. Há uma regra de repost ativa para `#GTAVI` (YouTube, mínimo de 50k views, 5 por dia).
+
+**Pendências conhecidas:**
+- Rotacionar a `service_role key` e o Personal Access Token do Supabase. Os dois foram expostos em chat durante o setup.
+- O caminho `H:\Meu Drive\...` está fixo em `scripts/agendar_automatico.py` e `.mcp.json`.
+- `.env.example` ainda descreve um Supabase local, mas o uso real é na nuvem.

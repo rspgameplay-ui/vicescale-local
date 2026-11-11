@@ -1,0 +1,119 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: vicescale_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vicescale_ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    environment:
+      # Descarrega o modelo da RAM após 2 min sem uso (libera ~2 GB entre vídeos).
+      - OLLAMA_KEEP_ALIVE=2m
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_PARALLEL=1
+    volumes:
+      - ollama_data:/root/.ollama
+    # IA local na RTX: muito mais rápida e libera ~2 GB de RAM. Se faltar VRAM
+    # (4 GB divididos com Whisper/Demucs), o Ollama divide entre GPU e CPU sozinho.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  media-worker-api:
+    # Mesma imagem do Celery (construída por ele): uma imagem de ~14 GB em vez de duas.
+    image: vicescale-media-worker:latest
+    pull_policy: never
+    container_name: vicescale_media_worker_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - OLLAMA_BASE_URL=http://ollama:11434
+    depends_on:
+      - redis
+      - ollama
+    ports:
+      - "8000:8000"
+    # O código fica DENTRO da imagem (COPY no Dockerfile): o projeto mora no
+    # Google Drive (H:) e o Docker não enxerga drives virtuais. Depois de
+    # mudar o Python: docker compose up -d --build media-worker-api media-worker-celery
+    volumes:
+      - worker_tmp:/tmp/vicescale
+      # Pacote da semana é gerado pela API direto na pasta de downloads do PC.
+      - C:/ViceScale/downloads:/downloads
+      - C:/ViceScale/config:/config
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  media-worker-celery:
+    build:
+      # Build a partir de cópia LOCAL (rebuild-worker.ps1 sincroniza antes): o Docker
+      # lê o Google Drive (H:) muito devagar e às vezes com arquivos desatualizados.
+      context: C:/ViceScale/build/media-worker
+      dockerfile: Dockerfile
+    image: vicescale-media-worker:latest
+    container_name: vicescale_media_worker_celery
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - OLLAMA_BASE_URL=http://ollama:11434
+      # XTTS pede aceite da licença CPML via input() — trava a task sem isso.
+      - COQUI_TOS_AGREED=1
+      # "video" libera o NVENC (encoder da RTX) dentro do container.
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      # 0 = modo manual (Pacote da semana + programar no YouTube Studio). 1 = postar pelo navegador.
+      - AUTO_PUBLISH=0
+    # RTX 3050: Whisper e Demucs na GPU (Ollama e XTTS seguem em CPU para caber nos 4 GB).
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    depends_on:
+      - redis
+      - ollama
+    volumes:
+      - worker_tmp:/tmp/vicescale
+      # Sessões das redes sociais (login_social.py) — pasta LOCAL, fora do Drive.
+      - C:/ViceScale/browser_sessions:/app/browser_sessions
+      # Pack de vídeos (B-Roll local) e downloads do ViceScrap: ficam no seu PC.
+      - C:/ViceScale/broll_pack:/broll_pack
+      - C:/ViceScale/downloads:/downloads
+      # Regras do repost automático.
+      - C:/ViceScale/config:/config
+      # Whisper/XTTS baixados uma vez só (sem isso, todo recreate rebaixa ~3,5GB).
+      - model_cache:/root/.cache
+      - tts_models:/root/.local/share/tts
+    # -B embute o Celery beat (agendador de publicações). concurrency=1: cada
+    # processo carrega Whisper+XTTS na RAM e o Ollama já disputa memória.
+    # max-memory-per-child: passou de 3 GB depois de um vídeo, o processo é
+    # reciclado e devolve a memória (os modelos recarregam no próximo vídeo).
+    command: ["celery", "-A", "celery_app", "worker", "-B", "--schedule=/tmp/celerybeat-schedule", "--loglevel=info", "--concurrency=1", "--max-memory-per-child=3000000"]
+
+volumes:
+  redis_data:
+  ollama_data:
+  worker_tmp:
+  model_cache:
+  tts_models:
