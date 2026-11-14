@@ -5,6 +5,7 @@ qwen2.5 com resposta forçada em JSON (`format: "json"`), sem depender de
 nenhuma API paga/fechada.
 """
 import json
+import re
 
 import httpx
 
@@ -17,7 +18,49 @@ class ViralBrainError(Exception):
     pass
 
 
-def _call_ollama(prompt: str, model: str | None = None) -> dict:
+import os as _os
+
+# Modelo maior só para a SELEÇÃO de cortes e títulos (qualidade do arco);
+# cai para o modelo padrão (3b) se não estiver instalado ou der OOM/timeout.
+ANALYSIS_MODEL = _os.getenv("OLLAMA_MODEL_ANALYSIS", "qwen2.5:7b")
+_analysis_ok: bool | None = None
+
+
+def _analysis_model() -> str | None:
+    global _analysis_ok
+    if _analysis_ok is None:
+        try:
+            tags = httpx.get(f"{settings.ollama_base_url}/api/tags", timeout=10).json().get("models", [])
+            _analysis_ok = any(m.get("name", "").startswith(ANALYSIS_MODEL) for m in tags)
+        except Exception:  # noqa: BLE001
+            _analysis_ok = False
+        print(f"[viral_brain] modelo de análise {ANALYSIS_MODEL}: {'ok' if _analysis_ok else 'indisponível, usando ' + settings.ollama_model}")
+    return ANALYSIS_MODEL if _analysis_ok else None
+
+
+def _call_analysis(prompt: str) -> dict:
+    """_call_ollama com o modelo de análise; erro/OOM/timeout -> modelo padrão."""
+    global _analysis_ok
+    model = _analysis_model()
+    if model:
+        try:
+            return _call_ollama(prompt, model=model, timeout=300.0)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[viral_brain] {model} falhou ({exc}); voltando para {settings.ollama_model}")
+            _analysis_ok = False
+    return _call_ollama(prompt)
+
+
+def unload_models() -> None:
+    """Tira os modelos da VRAM/RAM (keep_alive 0) antes do Demucs/render."""
+    for m in {ANALYSIS_MODEL, settings.ollama_model}:
+        try:
+            httpx.post(OLLAMA_GENERATE_URL, json={"model": m, "keep_alive": 0}, timeout=30)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _call_ollama(prompt: str, model: str | None = None, timeout: float = 600.0) -> dict:
     # O Ollama corta silenciosamente o que passa de num_ctx (padrão 4096
     # tokens): sem isso, a IA só "vê" o começo de vídeos longos. ~3 chars/token
     # em PT-BR, mais folga para a resposta.
@@ -35,7 +78,7 @@ def _call_ollama(prompt: str, model: str | None = None) -> dict:
     last_exc: Exception | None = None
     for attempt in range(2):  # 1 nova tentativa se a IA cair ou demorar demais
         try:
-            response = httpx.post(OLLAMA_GENERATE_URL, json=payload, timeout=600.0)
+            response = httpx.post(OLLAMA_GENERATE_URL, json=payload, timeout=timeout)
             response.raise_for_status()
             break
         except httpx.HTTPError as exc:
@@ -92,8 +135,8 @@ DEFAULT_CTA = "Siga para mais conteúdos como este."
 
 # Faixas de duração por modo (segundos).
 CLIP_MODES = {
-    "short": {"min": 35.0, "max": 90.0},
-    "long": {"min": 480.0, "max": 600.0},
+    "short": {"min": 30.0, "max": 170.0},   # Shorts: o arco decide; teto < 3 min (margem)
+    "long": {"min": 300.0, "max": 480.0},   # vídeo: 5 a 8 min
 }
 
 METADATA_RULES = f"""Regras dos METADADOS de cada corte:
@@ -111,6 +154,12 @@ def _shorten_title(title: str, limit: int = TITLE_MAX_CHARS) -> str:
     if len(title) <= limit:
         return title
     cut = title[:limit + 1].rsplit(" ", 1)[0].rstrip(" ,.;:-")
+    # não termina pendurado em artigo/preposição ("...ENTREVISTA OFICIAL COM A")
+    words = cut.split()
+    while len(words) > 3 and words[-1].lower() in {"a", "o", "as", "os", "com", "de", "da", "do", "das", "dos", "e",
+                                                    "para", "pra", "no", "na", "em", "um", "uma", "que", "por"}:
+        words.pop()
+    cut = " ".join(words).rstrip(" ,.;:-")
     return cut or title[:limit]
 
 
@@ -216,6 +265,515 @@ Responda ESTRITAMENTE em JSON no seguinte formato, sem nenhum texto adicional:
     if not clips:
         raise ViralBrainError("A IA não retornou nenhum corte válido. Tente um vídeo mais longo ou com mais fala.")
     return clips
+
+
+def _sentences(words: list[dict], gap_ms: int = 600) -> list[dict]:
+    """Frases pela pontuação do Whisper ou por pausa > 0,6s: {start, end, text}."""
+    out: list[dict] = []
+    cur: list[dict] = []
+    for i, w in enumerate(words):
+        cur.append(w)
+        nxt = words[i + 1] if i + 1 < len(words) else None
+        if nxt is None or w["word"].rstrip().endswith((".", "!", "?")) or nxt["start_ms"] - w["end_ms"] > gap_ms:
+            out.append({"start": cur[0]["start_ms"] / 1000, "end": cur[-1]["end_ms"] / 1000,
+                        "text": " ".join(x["word"].strip() for x in cur)})
+            cur = []
+    return out
+
+
+# Promessa/setup: o corte que contém uma dessas frases TEM que conter a entrega.
+PROMISE_RE = re.compile(
+    r"(vou (te |lhes? |voc[êe]s? )?(mostrar|contar|explicar|falar)|vamos (ver|descobrir|falar)|"
+    r"a resposta [ée]|o motivo [ée]|a raz[ãa]o [ée]|descubra|sabe por ?qu[êe]|olha (s[óo]|isso)|"
+    r"\b(\d+|duas|tr[êe]s|quatro|cinco|seis|sete|dez) (coisas|motivos|raz[õo]es|detalhes|segredos|dicas|mudan[çc]as)\b|"
+    r"\bprimeir[oa]( coisa)?\b|o que (ningu[ée]m|poucos) (sabe|percebeu)|antes de (tudo|mais nada)|"
+    r"a grande (novidade|quest[ãa]o)|isso muda tudo)",
+    re.IGNORECASE,
+)
+# Fim ruim: pergunta, reticências ou frase que só abre o próximo assunto.
+_BAD_END_RE = re.compile(r"(\?\s*$|\.\.\.\s*$|…\s*$)")
+_BAD_END_START_RE = re.compile(
+    r"^(e a[ií]|s[óo] que|e tamb[ée]m|tipo assim)\b",
+    re.IGNORECASE,
+)
+
+
+# Só as promessas FORTES impedem um fim (palavras comuns como "primeiro" não).
+_STRONG_PROMISE_RE = re.compile(
+    r"(vou (te |lhes? |voc[êe]s? )?(mostrar|contar|explicar)|a resposta [ée]|o motivo [ée]|a raz[ãa]o [ée]|"
+    r"descubra|sabe por ?qu[êe]|vamos (ver|descobrir))",
+    re.IGNORECASE,
+)
+
+
+def _bad_ending(sentence: str) -> bool:
+    """Fim que deixa o espectador no ar: pergunta, reticências, "e aí...",
+    promessa forte ainda não cumprida ou fragmento de 1-2 palavras."""
+    s = sentence.strip()
+    return bool(_BAD_END_RE.search(s) or _BAD_END_START_RE.match(s) or _STRONG_PROMISE_RE.search(s)
+                or len(s.split()) < 3)
+
+
+def _locate_arc(sents: list[dict], i0: int, max_len: float, back_s: float = 20.0) -> tuple[int, int, int] | None:
+    """Mostra ~20s antes e até `max_len` depois do ponto escolhido e pede ao
+    LLM os índices: onde o assunto começa, onde ele é ENTREGUE (payoff) e a
+    última frase que fecha. Retorna (i, j) absolutos ou None (sem entrega)."""
+    lo = i0
+    while lo > 0 and sents[i0]["start"] - sents[lo - 1]["start"] <= back_s:
+        lo -= 1
+    hi = i0
+    while hi + 1 < len(sents) and sents[hi + 1]["end"] - sents[i0]["start"] <= max_len:
+        hi += 1
+    listing = "\n".join(f"[{k - lo}] ({sents[k]['start'] - sents[lo]['start']:.0f}s) {sents[k]['text'][:200]}"
+                        for k in range(lo, hi + 1))
+    prompt = f"""Você monta Shorts a partir de um vídeo. Frases numeradas (com o segundo em que começam).
+O assunto escolhido começa perto da frase [{i0 - lo}].
+
+{listing}
+
+Encontre o ARCO COMPLETO desse assunto:
+- start_sentence: a frase que APRESENTA o assunto (o setup) — pode ser um pouco antes de [{i0 - lo}].
+- payoff_sentence: a frase que ENTREGA o que foi prometido/perguntado: a resposta, a revelação, o número,
+  a conclusão, a opinião final sobre o assunto.
+- payoff_clarity: 0 a 10, o quanto essa frase realmente responde/conclui o assunto (0 = nunca é respondido).
+- end_sentence: a última frase do corte (>= payoff_sentence), uma AFIRMAÇÃO que fecha o raciocínio;
+  nunca uma pergunta, nunca "e aí...", nunca o começo de outro assunto.
+
+Responda SOMENTE em JSON: {{"start_sentence": int, "payoff_sentence": int, "end_sentence": int, "payoff_clarity": int}}"""
+    try:
+        r = _call_analysis(prompt)
+        si = int(r.get("start_sentence", i0 - lo)) + lo
+        pi = int(r.get("payoff_sentence", -1))
+        ei = int(r.get("end_sentence", pi)) + lo
+        clarity = int(float(r.get("payoff_clarity", 5)))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[viral_brain] _locate_arc falhou: {exc}")
+        return None
+    if pi < 0 or clarity < 5:
+        return None
+    pi = max(lo, min(pi + lo, hi))
+    si = max(lo, min(si, i0 + 2, pi))
+    ei = max(pi, min(ei, hi))
+    while ei + 1 <= hi and _bad_ending(sents[ei]["text"]):
+        ei += 1
+    if sents[ei]["end"] - sents[si]["start"] > max_len:
+        return None
+    return si, ei, clarity
+
+
+def validate_arc(words: list[dict], start: float, end: float, min_len: float, max_len: float,
+                 max_attempts: int = 3) -> dict:
+    """Validação estrita do arco PROMESSA -> ENTREGA de um corte.
+
+    1. O LLM lê o TEXTO LITERAL do corte e responde JSON {has_setup,
+       has_payoff, standalone, ends_on_conclusion, score, hook_sentence,
+       title}. Reprovado se qualquer flag for false.
+    2. Heurística independente: o corte não pode terminar em pergunta,
+       reticências, conectivo ("e aí", "então", "mas"...) ou numa promessa;
+       se o texto promete algo ("vou mostrar", "3 coisas", "o motivo é"...),
+       o LLM tem que confirmar a entrega.
+    3. Reprovado: recua o início (falta setup) e/ou avança o fim até a
+       próxima frase conclusiva, e valida de novo (até `max_attempts`).
+       Se não couber em `max_len`, o candidato é DESCARTADO (ok=False).
+
+    Retorna {ok, start, end, reason, title, score, hook: (a, b) | None,
+    flags, attempts}; start/end sempre em limites de frase."""
+    sents = _sentences(words)
+    inside = [i for i, s in enumerate(sents) if s["end"] > start + 0.3 and s["start"] < end - 0.3]
+    fail = {"ok": False, "start": start, "end": end, "reason": "", "title": "", "score": 0, "hook": None,
+            "flags": {}, "attempts": 0}
+    if not inside:
+        return {**fail, "reason": "sem frases no trecho"}
+    i, j = inside[0], inside[-1]
+    # 1ª etapa (seleção, mais confiável num LLM pequeno que um sim/não):
+    # o LLM aponta onde o assunto é apresentado e onde ele é ENTREGUE.
+    located = _locate_arc(sents, i, max_len)
+    if located is None:
+        return {**fail, "reason": "LLM não achou a entrega desse assunto em até "
+                f"{max_len:.0f}s", "attempts": 1}
+    i, j, clarity = located
+    best_located = (i, j)
+    last_reason = ""
+    for attempt in range(1, max_attempts + 1):
+        # fim ruim pela heurística: avança até uma frase conclusiva antes de gastar LLM
+        while j + 1 < len(sents) and _bad_ending(sents[j]["text"]) and sents[j + 1]["end"] - sents[i]["start"] <= max_len:
+            j += 1
+        # curto demais: completa frase a frase (sem gastar tentativa do LLM)
+        grow_back = False
+        while sents[j]["end"] - sents[i]["start"] < min_len and (i > 0 or j + 1 < len(sents)):
+            if (grow_back and i > 0) or j + 1 >= len(sents):
+                i -= 1
+            else:
+                j += 1
+            grow_back = not grow_back
+        dur = sents[j]["end"] - sents[i]["start"]
+        if dur > max_len:
+            if attempt > 1 and best_located:
+                i, j = best_located              # a extensão estourou: volta ao arco localizado
+                dur = sents[j]["end"] - sents[i]["start"]
+            else:
+                return {**fail, "attempts": attempt, "reason": f"entrega não cabe em {max_len:.0f}s ({last_reason})"}
+        listing = "\n".join(f"[{k - i}] {sents[k]['text'][:260]}" for k in range(i, j + 1))
+        promise = bool(PROMISE_RE.search(" ".join(sents[k]["text"] for k in range(i, j + 1))))
+        prompt = f"""Você é editor-chefe de Shorts. Abaixo está o TEXTO LITERAL de um corte (frases numeradas, {dur:.0f}s).
+Avalie com rigor, como um espectador que NUNCA viu o vídeo original:
+
+{listing}
+
+- has_setup: a frase [0] apresenta o assunto sozinha (não começa com "isso", "ele", "aí", resposta a algo de fora).
+- has_payoff: o corte ENTREGA o que promete — a resposta, a revelação, a conclusão ou a reação.
+  Se alguma frase promete algo ("vou mostrar", "o motivo é", "3 coisas", pergunta), a entrega TEM que estar no texto.
+- standalone: dá para entender tudo sem o resto do vídeo.
+- ends_on_conclusion: a ÚLTIMA frase fecha o raciocínio (afirmação/conclusão), não é pergunta, gancho, "e aí..." nem começo de outro assunto.
+- score: 0-100, o quanto prende e satisfaz quem assiste.
+- hook_sentence: índice da frase de MAIOR impacto do próprio corte (de preferência a revelação/entrega), para virar o cold open.
+- title: título de até {TITLE_MAX_CHARS} caracteres que descreve EXATAMENTE o que o corte entrega (nada que ele não mostre).
+
+Responda SOMENTE em JSON: {{"has_setup": bool, "has_payoff": bool, "standalone": bool, "ends_on_conclusion": bool,
+"score": int, "hook_sentence": int, "title": "...", "reason": "<até 15 palavras>"}}"""
+        try:
+            r = _call_analysis(prompt)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[viral_brain] validate_arc falhou: {exc}")
+            return {**fail, "start": sents[i]["start"], "end": sents[j]["end"], "attempts": attempt,
+                    "reason": "LLM indisponível"}
+        flags = {k: bool(r.get(k)) for k in ("has_setup", "has_payoff", "standalone", "ends_on_conclusion")}
+        last_reason = str(r.get("reason", ""))[:160]
+        bad_end = _bad_ending(sents[j]["text"])
+        # Entrega e fechamento são obrigatórios (a queixa do usuário: "promete e
+        # não chega lá"); setup/standalone: basta um (o LLM pequeno é pessimista).
+        passed = flags["has_payoff"] and flags["ends_on_conclusion"] and (flags["has_setup"] or flags["standalone"])
+        # entrega apontada com clareza alta na 1ª etapa + o revisor confirma a entrega OU o fechamento
+        passed = passed or (clarity >= 7 and (flags["has_payoff"] or flags["ends_on_conclusion"]))
+        if passed and not bad_end:
+            try:
+                h = i + max(0, min(int(r.get("hook_sentence", 0)), j - i))
+            except (TypeError, ValueError):
+                h = j
+            hook = (sents[h]["start"], sents[h]["end"]) if sents[h]["start"] - sents[i]["start"] >= 4.0 else None
+            try:
+                score = max(0, min(100, int(float(r.get("score", 60)))))
+            except (TypeError, ValueError):
+                score = 60
+            return {"ok": True, "start": sents[i]["start"], "end": sents[j]["end"], "reason": last_reason,
+                    "title": _shorten_title(str(r.get("title") or "").strip()) if r.get("title") else "",
+                    "score": score, "hook": hook, "flags": flags, "attempts": attempt, "promise": promise}
+        # conserta e tenta de novo
+        if not flags["has_setup"] and i > 0:
+            i -= 1
+        if not (flags["has_payoff"] and flags["ends_on_conclusion"]) or bad_end or not flags["standalone"]:
+            target = sents[j]["end"] + 25.0          # até ~25s a mais por tentativa
+            while j + 1 < len(sents) and sents[j + 1]["end"] <= target:
+                j += 1
+            while j + 1 < len(sents) and _bad_ending(sents[j]["text"]):
+                j += 1
+    return {**fail, "start": sents[i]["start"], "end": sents[j]["end"], "attempts": max_attempts,
+            "reason": f"sem entrega/fechamento após {max_attempts} tentativas ({last_reason})"}
+
+
+# ---------------------------------------------------------------------------
+# Cortes por CAPÍTULO de assunto (arco completo por construção)
+# ---------------------------------------------------------------------------
+def _chunks(sents: list[dict], target_s: float = 18.0) -> list[dict]:
+    """Agrupa frases em blocos de ~18s (sempre em fronteira de frase)."""
+    out, cur = [], []
+    for s in sents:
+        cur.append(s)
+        if cur[-1]["end"] - cur[0]["start"] >= target_s:
+            out.append({"start": cur[0]["start"], "end": cur[-1]["end"], "sents": cur,
+                        "text": " ".join(x["text"] for x in cur)})
+            cur = []
+    if cur:
+        out.append({"start": cur[0]["start"], "end": cur[-1]["end"], "sents": cur,
+                    "text": " ".join(x["text"] for x in cur)})
+    return out
+
+
+def chapterize(words: list[dict], batch: int = 14) -> list[dict]:
+    """Divide o vídeo em CAPÍTULOS de assunto: o LLM só rotula blocos de ~18s
+    ("novo assunto?" + rótulo curto) — tarefa fácil até para um modelo de 3B —
+    e blocos seguidos do mesmo assunto viram um capítulo. Um capítulo tem
+    setup, desenvolvimento e entrega por construção (o criador abre e fecha
+    o assunto antes de mudar)."""
+    chunks = _chunks(_sentences(words))
+    if not chunks:
+        return []
+    labels: list[tuple[bool, str]] = []
+    prev_label = ""
+    for b0 in range(0, len(chunks), batch):
+        group = chunks[b0:b0 + batch]
+        listing = "\n".join(f"[{k}] {c['text'][:420]}" for k, c in enumerate(group))
+        prompt = f"""Trechos seguidos de um vídeo sobre GTA 6, em ordem. O assunto do trecho anterior a [0] era: "{prev_label or 'início do vídeo'}".
+Para CADA trecho diga se ele COMEÇA um assunto novo (true) ou continua o assunto anterior (false), e dê um rótulo curto (3 a 6 palavras) do assunto.
+Abertura do canal ("fala galera", "se inscreve") e encerramento contam como assunto próprio com rótulo "vinheta".
+ANÚNCIO/PUBLICIDADE (patrocinador, curso, escola, faculdade, app, cupom, desconto, "link na descrição") também é rótulo "vinheta".
+
+{listing}
+
+Responda SOMENTE em JSON: {{"items": [{{"i": 0, "new_topic": bool, "label": "..."}}, ...]}}"""
+        try:
+            # Rotular blocos é tarefa fácil: o 3B cabe inteiro na GPU e responde em
+            # segundos (o 7B divide CPU/GPU e levava minutos só nesta etapa).
+            items = {int(x.get("i", -1)): x for x in _extract_list(_call_ollama(prompt), "items") if isinstance(x, dict)}
+        except Exception as exc:  # noqa: BLE001
+            print(f"[viral_brain] chapterize falhou no lote {b0}: {exc}")
+            items = {}
+        for k in range(len(group)):
+            it = items.get(k, {})
+            lab = str(it.get("label") or prev_label or "assunto")[:60]
+            labels.append((bool(it.get("new_topic", k == 0 and b0 == 0)), lab))
+            prev_label = lab
+    chapters: list[dict] = []
+    for c, (new, lab) in zip(chunks, labels):
+        if new or not chapters:
+            chapters.append({"label": lab, "chunks": [c]})
+        else:
+            chapters[-1]["chunks"].append(c)
+    for ch in chapters:
+        ch["start"], ch["end"] = ch["chunks"][0]["start"], ch["chunks"][-1]["end"]
+        ch["sents"] = [s for c in ch["chunks"] for s in c["sents"]]
+    return chapters
+
+
+_BAD_START_RE = re.compile(
+    r"^(ou seja|isso|isto|esse|essa|e a[ií]|a[ií]|e |mas |por[ée]m|porque|ent[ãa]o|tipo|t[áa] |olha|n[ée]|que |inclusive|al[ée]m disso|"
+    r"bom,? galera|bom,|enfim|s[óo] foi|fora (isso|v[áa]rias)|mesmo a[ií])",
+    re.IGNORECASE,
+)
+# fins proibidos no fechamento do capítulo: transição, anúncio do próximo tópico, despedida
+_CHAPTER_BAD_END_RE = re.compile(
+    r"(vamos falar|vou (mencionar|falar|mostrar)|olha aqui|antes de|agora (vamos|eu)|pr[óo]ximo (t[óo]pico|assunto)|"
+    r"valeu|falou|tamo junto|at[ée] a pr[óo]xima|fui|se inscrev|deixa (o|seu) like|bora l[áa]|"
+    r"tudo bem|pensei nisso|comentou sobre isso|falou sobre isso|bem interessante|muito interessante|"
+    r"como eu (disse|falei)|enfim|[ée] isso a[ií]|vou deixar|a gente v[êe]|vamos? ver|daqui a pouco|"
+    r"e v[áa]rios outros|entre outros|e por a[ií] vai|"
+    r"depois eu|mais pra frente|no pr[óo]ximo|outro v[íi]deo|coment[aá] a[ií]|me conta)",
+    re.IGNORECASE,
+)
+
+
+def _bad_start(sentence: str) -> bool:
+    s = sentence.strip()
+    # começa em minúscula = continuação de frase cortada pela pausa
+    return bool(_BAD_START_RE.match(s)) or len(s.split()) < 4 or (s[:1].isalpha() and s[:1].islower())
+
+
+def _clean_title(title: str, fallback: str) -> str:
+    """Título sem hashtags no meio (as hashtags vão na descrição)."""
+    t = " ".join(w for w in str(title).split() if not w.startswith("#")).strip(" -:|")
+    return _shorten_title(t or fallback.upper())
+
+
+_SPANISH_RE = re.compile(r"\b(venta|una|es la|los|las|el juego|precio|lanzamiento|tambi[ée]n|porque no)\b", re.IGNORECASE)
+
+
+def _verify_title(title: str, text: str, payoff: str, fallback: str) -> str:
+    """Título fiel: PT-BR e sem nomes/fatos fora do texto literal. Um LLM
+    confere; reprovado, refaz a partir da frase de entrega."""
+    title = _clean_title(title, fallback)
+    prompt = f"""TEXTO LITERAL de um corte:
+{text[:3000]}
+
+TÍTULO proposto: "{title}"
+
+O título está em português do Brasil, SEM erro de ortografia (ex.: "PIEÇAS" e "CHEIAM" estão errados), E só usa nomes, números e fatos que aparecem no texto acima?
+Se não, escreva um título novo em MAIÚSCULAS (até {TITLE_MAX_CHARS} caracteres), no estilo dos Shorts de sucesso:
+pergunta direta ou afirmação forte, ex.: "ULTIMATE EDITION É UMA ARMADILHA?!", "O PREÇO DO GTA 6 É O SEGUINTE",
+"A POLÍCIA DO GTA 6 SABE TUDO?!",
+em português do Brasil, baseado nesta frase de entrega: "{payoff[:300]}".
+Responda SOMENTE em JSON: {{"faithful": bool, "title": "<o título final>"}}"""
+    try:
+        r = _call_analysis(prompt)
+        final = str(r.get("title") or title) if not r.get("faithful", True) else title
+        final = " ".join(w for w in final.split() if not w.startswith("#")).upper()
+        if len(final) > TITLE_MAX_CHARS:
+            # passou de 50: o LLM encurta (nunca cortar no meio de palavra)
+            r2 = _call_analysis(
+                f'Encurte este título para no MÁXIMO {TITLE_MAX_CHARS} caracteres, mantendo o sentido, em MAIÚSCULAS, '
+                f'português do Brasil, no estilo direto de Shorts ("É O SEGUINTE...", "É UMA ARMADILHA?!", '
+                f'pergunta direta): "{final}". Responda SOMENTE em JSON: {{"title": "..."}}'
+            )
+            final = str(r2.get("title") or final).upper()
+        final = _clean_title(final, fallback)
+    except Exception:  # noqa: BLE001
+        final = title
+    if _SPANISH_RE.search(final):
+        final = _clean_title(fallback, fallback)
+    return final
+
+
+PREFERRED_MAX_S = 75.0     # referências: 22-55s; capítulo maior vira a sua melhor ideia única
+
+
+def _best_single_idea(sents: list[dict], min_len: float, target: tuple[float, float] = (25.0, 60.0)) -> list[dict] | None:
+    """Capítulo longo: o LLM escolhe UMA ideia completa de ~25-60s dentro dele
+    (começa apresentando, termina na entrega). Fronteiras sempre de frase."""
+    t0 = sents[0]["start"]
+    listing = "\n".join(f"[{k}] ({s['start'] - t0:.0f}s) {s['text'][:220]}" for k, s in enumerate(sents))
+    prompt = f"""Trecho de um vídeo sobre GTA 6 (frases numeradas, com o segundo em que começam):
+
+{listing}
+
+Escolha UMA única ideia completa para um Short de {target[0]:.0f} a {target[1]:.0f} segundos:
+a mais forte/surpreendente (revelação, opinião polêmica, número, comparação). Ela deve COMEÇAR numa frase que
+apresenta o assunto sozinha e TERMINAR na frase que entrega a resposta/conclusão dessa ideia (afirmação, sem pergunta).
+Responda SOMENTE em JSON: {{"start_sentence": int, "end_sentence": int}}"""
+    try:
+        r = _call_analysis(prompt)
+        a, b = int(r.get("start_sentence", 0)), int(r.get("end_sentence", len(sents) - 1))
+    except Exception:  # noqa: BLE001
+        return None
+    a = max(0, min(a, len(sents) - 1))
+    b = max(a, min(b, len(sents) - 1))
+    while a < b and _bad_start(sents[a]["text"]):
+        a += 1
+    while b > a and (_bad_ending(sents[b]["text"]) or _CHAPTER_BAD_END_RE.search(sents[b]["text"])):
+        b -= 1
+    dur = sents[b]["end"] - sents[a]["start"]
+    return sents[a:b + 1] if min_len <= dur <= target[1] * 1.6 else None
+
+
+def _trim_chapter(ch: dict, min_len: float, max_len: float) -> tuple[int, int] | None:
+    """Fronteiras finais do capítulo: tira a cauda que termina em pergunta,
+    promessa ou "e aí..." e, se passar do teto, fecha no último bloco que cabe
+    terminando numa frase conclusiva. Retorna índices de frase (i, j)."""
+    sents = ch["sents"]
+    i, j = 0, len(sents) - 1
+    # início que depende de algo dito antes ("ou seja", "isso", "e aí", "porque"...)
+    while i < min(3, j) and _bad_start(sents[i]["text"]):
+        i += 1
+    while j > i and sents[j]["end"] - sents[i]["start"] > max_len:
+        j -= 1
+    punctuated = sum(s["text"].rstrip().endswith((".", "!", "?")) for s in sents) >= len(sents) * 0.5
+    while j > i and (_bad_ending(sents[j]["text"]) or _CHAPTER_BAD_END_RE.search(sents[j]["text"])
+                     # frase cortada pela pausa (sem ponto final, ex.: "...que tinham o nome de Project")
+                     or (punctuated and not sents[j]["text"].rstrip().endswith((".", "!")))
+                     or len(sents[j]["text"].split()) < 5):
+        j -= 1
+    if sents[j]["end"] - sents[i]["start"] < min_len:
+        return None
+    return i, j
+
+
+_AD_RE = re.compile(
+    r"(patrocin|publicidade|parceir[oa] do (canal|v[íi]deo)|cupom|desconto|link na descri|link aqui|"
+    r"alunos|escola de|faculdade|curso|matr[íi]cula|empregad[oa]s|baixe o app|use o c[óo]digo|frete gr[áa]tis)",
+    re.IGNORECASE,
+)
+
+
+_HOOKY_RE = re.compile(
+    r"(revel|confirm|oficial|pre[çc]o|custo|vaz|data|lan[çc]amento|pol[íi]cia|mapa|personagem|segredo|nunca|"
+    r"primeir|maior|melhor|pior|vai ter|n[ãa]o vai|insano|absurdo|bilh|milh|d[óo]lar|reais|real|trailer|"
+    r"rockstar|ps5|xbox|pc|online|edi[çc][ãa]o|ultimate|pr[ée]-venda)",
+    re.IGNORECASE,
+)
+
+
+def _prescore(sents: list[dict]) -> float:
+    """Triagem barata (sem LLM) para decidir quais capítulos vale avaliar:
+    duração no alcance das referências, números e palavras de gancho."""
+    dur = sents[-1]["end"] - sents[0]["start"]
+    text = " ".join(s["text"] for s in sents)
+    score = 30.0 if 30 <= dur <= 75 else 15.0 if dur <= 120 else 5.0
+    score += 10.0 if re.search(r"\d", text) else 0.0
+    score += min(15.0, 3.0 * len(_HOOKY_RE.findall(text)))
+    score += 5.0 if any("?" in s["text"] for s in sents[:2]) else 0.0
+    return score
+
+
+def select_topic_windows(words: list[dict], duration: float, max_clips: int, min_len: float = 30.0,
+                         max_len: float = 170.0) -> list[tuple[dict, float, float]]:
+    """Cortes = capítulos completos (30-170s), avaliados pelo LLM com o texto
+    literal: entrega obrigatória, título fiel ao conteúdo e frase de entrega
+    para o cold open. Retorna [(cand, início, fim)] ordenado por score.
+
+    Velocidade: antes o 7B avaliava TODOS os capítulos (4-7 chamadas cada, 2-5 min
+    por vídeo). Agora uma triagem sem LLM ordena os capítulos e o 7B avalia só os
+    melhores, parando quando já tem cortes suficientes; título e gancho são
+    conferidos só nos cortes finais."""
+    chapters = [c for c in chapterize(words) if "vinheta" not in c["label"].lower()]
+    # Publicidade que o LLM não rotulou: fora (ex.: anúncio de escola de tecnologia no meio do vídeo).
+    chapters = [c for c in chapters if len(_AD_RE.findall(" ".join(x["text"] for x in c["sents"]))) < 2]
+    pool: list[tuple[float, dict, list[dict]]] = []
+    for ch in chapters:
+        bounds = _trim_chapter(ch, min_len, max_len)
+        if bounds:
+            i, j = bounds
+            sents = ch["sents"][i:j + 1]
+            pool.append((_prescore(sents), ch, sents))
+    pool.sort(key=lambda x: -x[0])
+    budget = max_clips * 2 + 2          # no máximo isso de capítulos vai para o 7B
+    scored: list[tuple[dict, float, float]] = []
+    for evaluated, (_, ch, sents) in enumerate(pool):
+        if evaluated >= budget or len(scored) > max_clips:
+            break
+        if sents[-1]["end"] - sents[0]["start"] > PREFERRED_MAX_S:
+            # 1ª tentativa 25-60s; capítulo muito longo: 2ª tentativa 40-90s
+            sents = (_best_single_idea(sents, min_len) or
+                     (_best_single_idea(sents, min_len, (40.0, 90.0)) if sents[-1]["end"] - sents[0]["start"] > 100 else None)
+                     or sents)
+        listing = "\n".join(f"[{k}] {s['text'][:260]}" for k, s in enumerate(sents))
+        dur = sents[-1]["end"] - sents[0]["start"]
+        prompt = f"""Você é editor-chefe de Shorts de GTA 6. TEXTO LITERAL de um corte ({dur:.0f}s) sobre "{ch['label']}":
+
+{listing}
+
+Avalie como um espectador que nunca viu o vídeo:
+- payoff_sentence: índice da frase que ENTREGA a informação principal (resposta, revelação, número, opinião final); -1 se não houver.
+- ends_on_conclusion: a última frase fecha o assunto (true/false).
+- score: 0-100, o quanto prende e satisfaz.
+- title: título PROVOCATIVO em MAIÚSCULAS (pergunta ou afirmação forte, até {TITLE_MAX_CHARS} caracteres) que o corte REALMENTE entrega, baseado na frase de entrega; SEM hashtags. Ex.: "ULTIMATE EDITION É UMA ARMADILHA?!".
+- hook_text: frase curta (até 8 palavras) para o gancho na tela, fiel ao conteúdo.
+REGRAS DO TÍTULO E DO GANCHO: sempre em PORTUGUÊS DO BRASIL; só nomes, números e fatos que aparecem
+LITERALMENTE no texto acima; nada inventado.
+
+Responda SOMENTE em JSON: {{"payoff_sentence": int, "ends_on_conclusion": bool, "score": int, "title": "...", "hook_text": "..."}}"""
+        try:
+            r = _call_analysis(prompt)
+            pi = int(r.get("payoff_sentence", -1))
+            score = max(0, min(100, int(float(r.get("score", 50)))))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[viral_brain] avaliação do capítulo falhou: {exc}")
+            continue
+        if pi < 0 or pi >= len(sents):
+            print(f"[topics] sem entrega: {ch['label']} ({dur:.0f}s)")
+            continue
+        # se a entrega está no fim e o LLM diz que não fecha, mantém até a entrega + 1 frase
+        if not r.get("ends_on_conclusion") and pi + 1 < len(sents) - 1:
+            sents = sents[:pi + 2]
+            while len(sents) > pi + 1 and (_bad_ending(sents[-1]["text"]) or _CHAPTER_BAD_END_RE.search(sents[-1]["text"])):
+                sents.pop()
+            if sents[-1]["end"] - sents[0]["start"] < min_len:
+                continue
+        hook = (sents[pi]["start"], sents[pi]["end"]) if sents[pi]["start"] - sents[0]["start"] >= 4.0 else None
+        cand = {
+            "start_time": sents[0]["start"], "end_time": sents[-1]["end"], "viral_score": score,
+            "title": _clean_title(r.get("title") or "", ch["label"]),
+            "hook_text": _clean_title(r.get("hook_text") or "", ch["label"])[:80],
+            "description": f"{_clean_title(r.get('title') or '', ch['label'])} {DEFAULT_CTA} #gta6 #gta #gtavi",
+            "viral_reasoning": f"capítulo: {ch['label']}",
+            "self_contained": True, "teaser_abs": hook,
+            "arc_check": {"ok": True, "reason": f"capítulo '{ch['label']}', entrega na frase {pi}",
+                          "payoff": sents[pi]["text"][:200], "flags": {"ends_on_conclusion": bool(r.get("ends_on_conclusion"))}},
+        }
+        cand["_verify"] = (" ".join(x["text"] for x in sents), sents[pi]["text"], ch["label"])
+        scored.append((cand, max(0.0, sents[0]["start"] - 0.15),
+                       min(duration or sents[-1]["end"] + 0.4, sents[-1]["end"] + 0.4)))
+    scored.sort(key=lambda x: -x[0].get("viral_score", 0))
+    final: list[tuple[dict, float, float]] = []
+    for cand, a, b in scored[:max_clips]:
+        # título e gancho conferidos (PT-BR, fiéis ao texto) só para quem vai ser renderizado
+        text, payoff, label = cand.pop("_verify")
+        title = _verify_title(cand.get("title") or "", text, payoff, label)
+        cand["title"] = title
+        cand["description"] = f"{title} {DEFAULT_CTA} #gta6 #gta #gtavi"
+        if cand.get("hook_text"):
+            cand["hook_text"] = _verify_title(cand["hook_text"], text, payoff, title)[:80]
+        final.append((normalize_metadata(cand), a, b))
+    for cand, _, _ in scored[max_clips:]:
+        cand.pop("_verify", None)
+    return final
 
 
 def plan_long_video(words: list[dict], video_duration_s: float) -> dict:
@@ -435,3 +993,55 @@ Responda ESTRITAMENTE em JSON: {{"lines": ["tradução da linha 1", "tradução 
                 out.append({"word": x, "start_ms": int(t), "end_ms": int(t + dur), "probability": 1.0})
                 t += dur
     return out
+
+
+# ---------------------------------------------------------------------------
+# Ênfase da edição dinâmica: palavras-chave do roteiro (Ollama local)
+# ---------------------------------------------------------------------------
+EMPHASIS_EMOJIS = ("🔥", "😱", "💰", "🤯", "🚨", "👀", "💥", "😂", "🚗", "🔫", "✅", "❌", "⚠️", "🏆", "💀", "❤️")
+
+
+def pick_emphasis_words(text: str, max_words: int = 8) -> list[dict]:
+    """Pede ao Ollama as palavras de maior impacto do trecho (números,
+    valores, nomes, palavras de choque) e um emoji para cada uma.
+
+    Retorna [{"word": "milhões", "emoji": "💰", "strength": 1|2}]. Em caso de
+    falha da IA, devolve [] e o dynamic_editor usa a heurística local."""
+    text = " ".join(text.split())[:3500]
+    if len(text.split()) < 5:
+        return []
+    emojis = " ".join(EMPHASIS_EMOJIS)
+    prompt = f"""Você é editor de vídeos curtos virais (TikTok/Shorts) sobre GTA 6.
+Leia a fala abaixo e escolha até {max_words} PALAVRAS ÚNICAS (exatamente como aparecem no texto)
+que merecem ênfase visual: números, valores em dinheiro, nomes, palavras de choque,
+exagero, revelação ou a punchline. Evite palavras comuns (artigos, verbos de ligação).
+
+Para cada uma, escolha 1 emoji desta lista: {emojis}
+strength=2 para as 2 ou 3 mais fortes (punchline/choque), strength=1 para o resto.
+
+FALA:
+{text}
+
+Responda ESTRITAMENTE em JSON: {{"keywords": [{{"word": "palavra", "emoji": "🔥", "strength": 2}}]}}"""
+    try:
+        raw = _extract_list(_call_ollama(prompt), "keywords")
+    except ViralBrainError as exc:
+        print(f"[viral_brain] palavras-chave via Ollama falharam: {exc}")
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    lowered = text.lower()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        word = str(item.get("word", "")).strip().strip(".,!?;:\"'").lower()
+        if not word or word in seen or len(word) < 2 or word not in lowered:
+            continue
+        emoji = item.get("emoji") if item.get("emoji") in EMPHASIS_EMOJIS else None
+        try:
+            strength = 2 if int(item.get("strength", 1)) >= 2 else 1
+        except (TypeError, ValueError):
+            strength = 1
+        seen.add(word)
+        out.append({"word": word, "emoji": emoji, "strength": strength})
+    return out[:max_words]

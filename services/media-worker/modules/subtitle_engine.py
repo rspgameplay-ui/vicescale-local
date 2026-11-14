@@ -23,6 +23,48 @@ TEMPLATES: dict[str, dict] = {
         "hook_bg": "#FF14A6",
         "progress_bar": True,
         "progress_color": "#FF14A6",
+        "emphasis_color": "#FFE600",   # palavra-chave gigante (edição dinâmica)
+        "intensity": "dynamic",
+    },
+    "podcast_split": {
+        # Estilo das referências (cortes de podcast de GTA): locutor + B-roll
+        # contextual empilhados, legenda de 2 palavras na emenda, branco com
+        # contorno preto grosso e palavra-chave amarela; sem caixa, sem emoji.
+        "label": "Podcast Split (referência)",
+        "font": "Montserrat ExtraBold",
+        "font_size": 86,
+        "base_color": "#FFFFFF",
+        "highlight_color": "#FFD400",
+        "words_per_chunk": 2,
+        "position": "center",
+        "uppercase": True,
+        "hook_banner": False,
+        "hook_bg": "#000000",
+        "progress_bar": False,
+        "progress_color": "#FFD400",
+        "emphasis_color": "#FF9F1A",
+        "intensity": "podcast",
+        "podcast_split": True,
+    },
+    "dark_tech": {
+        # Skill motion-video-builder (Dark Tech / Builder): Anton condensada em
+        # caixa alta, branco puro com a palavra ativa em Verde Neon, abaixo da
+        # janela do locutor (safe zone do Shorts). Composição em dark_tech.py.
+        "label": "Dark Tech / Builder",
+        "font": "Anton",
+        "font_size": 96,
+        "base_color": "#FFFFFF",
+        "highlight_color": "#00E65B",
+        "words_per_chunk": 2,
+        "position": "below_window",
+        "uppercase": True,
+        "hook_banner": False,
+        "hook_bg": "#7B2CBF",
+        "progress_bar": True,
+        "progress_color": "#00E65B",
+        "emphasis_color": "#00A8FF",
+        "intensity": "podcast",
+        "dark_tech": True,
     },
     "gta_vice_city": {
         "label": "GTA Vice City",
@@ -37,6 +79,8 @@ TEMPLATES: dict[str, dict] = {
         "hook_bg": "#FF2E88",
         "progress_bar": True,
         "progress_color": "#00F0FF",
+        "emphasis_color": "#FF2E88",   # palavra-chave gigante (edição dinâmica)
+        "intensity": "insane",
     },
     "mrbeast_yellow": {
         "label": "MrBeast Amarelo",
@@ -51,6 +95,8 @@ TEMPLATES: dict[str, dict] = {
         "hook_bg": "#E10600",
         "progress_bar": False,
         "progress_color": "#FFE600",
+        "emphasis_color": "#00FF66",   # palavra-chave gigante (edição dinâmica)
+        "intensity": "insane",
     },
     "gta_green_money": {
         "label": "Dinheiro Verde",
@@ -65,6 +111,8 @@ TEMPLATES: dict[str, dict] = {
         "hook_bg": "#0A7A32",
         "progress_bar": True,
         "progress_color": "#00FF66",
+        "emphasis_color": "#FFE600",   # palavra-chave gigante (edição dinâmica)
+        "intensity": "dynamic",
     },
     "minimal_clean": {
         "label": "Minimalista",
@@ -79,6 +127,8 @@ TEMPLATES: dict[str, dict] = {
         "hook_bg": "#000000",
         "progress_bar": False,
         "progress_color": "#FFFFFF",
+        "emphasis_color": "#FF14A6",   # palavra-chave gigante (edição dinâmica)
+        "intensity": "clean",
     },
 }
 
@@ -88,6 +138,7 @@ DEFAULT_TEMPLATE_ID = "hormozi_pink"
 _LEGACY_HIGHLIGHTS = {"pink": "#FF14A6", "yellow": "#FFE600", "green": "#00FF66"}
 
 HOOK_DURATION_MS = 3500
+_HOOK_POP = r"\fscx70\fscy70\t(0,140,\fscx112\fscy112)\t(140,260,\fscx100\fscy100)"
 
 
 def resolve_template(style: dict | None) -> dict:
@@ -103,7 +154,17 @@ def resolve_template(style: dict | None) -> dict:
     if style.get("position") in VALID_POSITIONS:
         template["position"] = style["position"]
         template["position_explicit"] = True
+    # Intensidade da edição dinâmica (clean/dynamic/insane) escolhida no Auto-Clipper/Editor.
+    if style.get("intensity") in VALID_INTENSITIES:
+        template["intensity"] = style["intensity"]
+    if isinstance(style.get("dynamic"), dict):   # overrides finos (ex.: {"ramps": 0, "lut": "teal_orange"})
+        template["dynamic"] = style["dynamic"]
+    if isinstance(style.get("strip_music"), bool):  # copyright: True = re-render sem a trilha original
+        template["strip_music"] = style["strip_music"]
     return template
+
+
+VALID_INTENSITIES = ("clean", "dynamic", "insane")
 
 
 VALID_POSITIONS = ("top", "center", "bottom_third")
@@ -163,11 +224,20 @@ def generate_ass_subtitles(
     hook_text: str | None = None,
     position: str | None = None,
     credit_text: str | None = None,
+    emphasis: dict[int, int] | None = None,
+    hook_big: bool = False,
+    tilt: bool = False,
 ) -> str:
     """Gera o .ass completo. `words` já deve estar relativo ao início do corte.
     `position` sobrescreve a do template (ex: "center" no split-screen, para
     a legenda ficar exatamente na divisória entre os dois vídeos).
+
+    `emphasis` = {índice da palavra: força 1|2}: enquanto a palavra-chave é
+    falada, o bloco some e ela aparece SOZINHA, gigante, na cor de ênfase,
+    com pop-in elástico (e inclinação leve no insane). `hook_big` deixa o
+    banner do gancho maior e com zoom de entrada.
     """
+    emphasis = emphasis or {}
     template = template or TEMPLATES[DEFAULT_TEMPLATE_ID]
     position = position or template["position"]
     highlight = hex_to_ass(template["highlight_color"])
@@ -180,6 +250,9 @@ def generate_ass_subtitles(
         alignment, margin_v = 2, 590
     elif position == "top":
         alignment, margin_v = 8, 260
+    elif position == "below_window":
+        # Dark Tech: faixa logo abaixo da janela 960x960 (y 1500), longe dos botões do Shorts.
+        alignment, margin_v = 8, 1545
     else:
         alignment, margin_v = 2, 380
     # Legenda no topo: o banner do gancho desce para não sobrepor.
@@ -197,7 +270,8 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{template["font"]},{template["font_size"]},{base},&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,7,3,{alignment},60,60,{margin_v},1
 Style: Credit,{template["font"]},30,&H40FFFFFF,&H000000FF,&H80000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,7,36,36,36,1
-Style: Hook,{template["font"]},70,&H00FFFFFF,&H000000FF,{hex_to_ass(template["hook_bg"])},{hex_to_ass(template["hook_bg"])},1,0,0,0,100,100,0,0,3,18,0,{hook_alignment},80,80,{hook_margin},1
+Style: Emph,{template["font"]},{int(template["font_size"] * 1.65)},{hex_to_ass(template.get("emphasis_color", template["highlight_color"]))},&H000000FF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,10,5,{alignment},40,40,{margin_v},1
+Style: Hook,{template["font"]},{96 if hook_big else 70},&H00FFFFFF,&H000000FF,{hex_to_ass(template["hook_bg"])},{hex_to_ass(template["hook_bg"])},1,0,0,0,100,100,0,0,3,18,0,{hook_alignment},80,80,{hook_margin},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -212,18 +286,33 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         hook = _clean_word(hook_text, uppercase=True)
         lines.append(
             f"Dialogue: 1,{_format_ass_timestamp(0)},{_format_ass_timestamp(HOOK_DURATION_MS)},"
-            f"Hook,,0,0,0,,{{\\fad(150,250)}}{hook}\n"
+            f"Hook,,0,0,0,,{{{_HOOK_POP if hook_big else ''}\\fad(150,250)}}{hook}\n"
         )
 
+    gidx = 0
     for chunk in _group_words(words, template["words_per_chunk"]):
         texts = [_clean_word(w["word"], template["uppercase"]) for w in chunk.words]
         for active_idx, active_word in enumerate(chunk.words):
+            word_idx, gidx = gidx, gidx + 1
             # Mantém o chunk na tela até a próxima palavra começar (sem "piscar").
             end_ms = (
                 chunk.words[active_idx + 1]["start_ms"]
                 if active_idx + 1 < len(chunk.words)
                 else active_word["end_ms"]
             )
+            if word_idx in emphasis:
+                # Palavra-chave: sozinha, gigante, colorida, com pop elástico.
+                strong = emphasis[word_idx] >= 2
+                end_ms = max(end_ms, active_word["start_ms"] + 380)
+                big = _clean_word(active_word["word"], True).strip(".,;:")
+                rot = (r"\frz-4" if word_idx % 2 else r"\frz3") if tilt else ""
+                peak = "128" if strong else "115"
+                pop = rf"\fscx45\fscy45\t(0,90,\fscx{peak}\fscy{peak})\t(90,180,\fscx100\fscy100)"
+                lines.append(
+                    f"Dialogue: 0,{_format_ass_timestamp(active_word['start_ms'])},{_format_ass_timestamp(end_ms)},"
+                    f"Emph,,0,0,0,,{{{pop}{rot}}}{big}\n"
+                )
+                continue
             text = " ".join(_render_word(t, i == active_idx, highlight) for i, t in enumerate(texts))
             lines.append(
                 f"Dialogue: 0,{_format_ass_timestamp(active_word['start_ms'])},{_format_ass_timestamp(end_ms)},"
@@ -233,4 +322,39 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         f.writelines(lines)
+    return output_path
+
+
+def generate_hook_ass(hook_text: str, output_path: str, template: dict, duration_s: float) -> str:
+    """Texto GRANDE do cold open (1-3s iniciais): caixa alta, centralizado no
+    terço superior, entra com zoom elástico e treme levemente no fim."""
+    hook = _clean_word(hook_text, uppercase=True)
+    words = hook.split()
+    # quebra em 2 linhas equilibradas para caber gigante em 1080px
+    if len(words) > 3:
+        mid = (len(words) + 1) // 2
+        hook = " ".join(words[:mid]) + r"\N" + " ".join(words[mid:])
+    color = hex_to_ass(template.get("emphasis_color", template["highlight_color"]))
+    size = 132 if len(hook_text) <= 22 else 112
+    end = _format_ass_timestamp(int(duration_s * 1000))
+    tags = r"{\fscx40\fscy40\t(0,120,\fscx118\fscy118)\t(120,240,\fscx100\fscy100)\1c" + color + "}"
+    content = f"""[Script Info]
+Title: ViceScale Cold Open
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Big,{template["font"]},{size},&H00FFFFFF,{color},&H00000000,&H78000000,1,0,0,0,100,100,0,0,1,11,6,8,50,50,330,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,{end},Big,,0,0,0,,{tags}{hook}
+"""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(content)
     return output_path

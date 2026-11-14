@@ -44,14 +44,25 @@ def video_bitrate_kbps(duration_s: float) -> int:
     return int(max(MIN_VIDEO_KBPS, min(MAX_VIDEO_KBPS, budget * 0.92)))
 
 
-def codec_args(duration_s: float) -> list[str]:
-    """Codificador com taxa de bits calculada pela duração, para o arquivo
-    final caber no limite de upload (NVENC na RTX; libx264 sem GPU)."""
-    k = video_bitrate_kbps(duration_s)
-    rate = ["-b:v", f"{k}k", "-maxrate", f"{int(k * 1.15)}k", "-bufsize", f"{k * 2}k"]
+# Master em QUALIDADE CONSTANTE (é ele que vai para o YouTube). Antes a taxa de bits
+# era calculada para o arquivo caber nos 46 MB do Supabase: num vídeo de 7 min isso
+# dava < 1 Mbps em 1080p (artefatos). Agora o master sai em CQ ~19-21 com teto na
+# taxa recomendada pelo YouTube (8-12 Mbps em 1080p30) e o upload para o Supabase
+# leva só uma cópia de prévia comprimida (tasks._fit_upload_size).
+MASTER_CQ = 20
+MASTER_MAXRATE_KBPS = 12000
+
+
+def codec_args(duration_s: float) -> list[str]:  # noqa: ARG001 - duração só importava no modo por orçamento
+    """Codificador do master: H.264 high, qualidade constante, AQ ligado
+    (NVENC na RTX; libx264 CRF sem GPU)."""
+    cap = ["-maxrate", f"{MASTER_MAXRATE_KBPS}k", "-bufsize", f"{MASTER_MAXRATE_KBPS * 2}k"]
     if NVENC:
-        return ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", *rate, "-pix_fmt", "yuv420p"]
-    return ["-c:v", "libx264", "-preset", "fast", *rate, "-pix_fmt", "yuv420p"]
+        return ["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", str(MASTER_CQ),
+                "-b:v", "0", *cap, "-spatial-aq", "1", "-temporal-aq", "1", "-aq-strength", "8",
+                "-bf", "3", "-profile:v", "high", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", str(MASTER_CQ - 2), *cap,
+            "-profile:v", "high", "-pix_fmt", "yuv420p"]
 
 
 
@@ -110,16 +121,26 @@ def _escape_ass_path(path: str) -> str:
 PROGRESS_BAR_HEIGHT = 14
 
 
-def _video_tail(label: str, ass_escaped: str, duration_s: float, progress_color: str | None) -> str:
-    """Final comum da cadeia de vídeo: queima as legendas .ass e, se o
-    template pedir, sobrepõe uma barra de progresso que cresce da esquerda
-    para a direita ao longo do clip (desliza com x = -w + w*t/duração)."""
+def _video_tail(
+    label: str, ass_escaped: str, duration_s: float, progress_color: str | None, dynamic=None,
+) -> str:
+    """Final comum da cadeia de vídeo: queima as legendas .ass, sobrepõe os
+    emojis da edição dinâmica (por cima da legenda) e, se o template pedir,
+    uma barra de progresso que cresce da esquerda para a direita ao longo do
+    clip (desliza com x = -w + w*t/duração)."""
+    chain = f"[{label}]ass='{ass_escaped}'[subbed]"
+    cur = "subbed"
+    if dynamic is not None and dynamic.emoji_overlays:
+        from modules import dynamic_editor
+
+        graph, cur = dynamic_editor.overlay_graph(dynamic, cur)
+        chain += ";" + graph
     if not progress_color:
-        return f"[{label}]ass='{ass_escaped}'[final_v]"
+        return chain + f";[{cur}]null[final_v]"
     return (
-        f"[{label}]ass='{ass_escaped}'[subbed];"
+        chain + ";"
         f"color=c={progress_color}:s={TARGET_WIDTH}x{PROGRESS_BAR_HEIGHT}:r={TARGET_FPS}[bar];"
-        f"[subbed][bar]overlay=x='-w+w*t/{duration_s:.3f}':y=H-h:shortest=1[final_v]"
+        f"[{cur}][bar]overlay=x='-w+w*t/{duration_s:.3f}':y=H-h:shortest=1[final_v]"
     )
 
 
@@ -140,8 +161,16 @@ class Polish:
     fade_s: float = 0.15
     audio_path: str | None = None   # WAV do audio_master (já cortado, mixado e em -14 LUFS)
     audio_index: int = 1
+    dynamic: object | None = None   # dynamic_editor.DynamicPlan (jump cuts, ênfase, grade, ramp...)
+    intermediate: bool = False      # saída vai para o pós-processo (cold open/loop): qualidade alta
 
     def out_duration(self, raw_duration: float) -> float:
+        if self.dynamic is not None:
+            return self.dynamic.out_len
+        return self.out_duration_raw(raw_duration)
+
+    def out_duration_raw(self, raw_duration: float) -> float:
+        """Duração só sem os silêncios (antes do speed ramp)."""
         return sum(b - a for a, b in self.keep) if self.keep else raw_duration
 
     def punch_count(self, raw_duration: float) -> int:
@@ -177,22 +206,28 @@ def _finish_chain(
     steps: list[str] = []
     if sel:
         steps.append(f"select='{sel}',setpts=N/FRAME_RATE/TB")
-    if p.punch_amount > 0:
+    if p.dynamic is not None:
+        from modules import dynamic_editor
+
+        steps += dynamic_editor.video_steps(p.dynamic)
+    elif p.punch_amount > 0:
         frames = int(p.punch_period * TARGET_FPS)
         steps.append(
             f"zoompan=z='1+{p.punch_amount}*mod(floor(on/{frames}),2)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:"
             f"s={TARGET_WIDTH}x{TARGET_HEIGHT}:fps={TARGET_FPS}"
         )
-    if p.fade_s > 0:
+    if p.fade_s > 0 and p.dynamic is None:   # na edição dinâmica o gancho entra seco (sem fade do preto)
         steps.append(f"fade=t=in:st=0:d={p.fade_s}")
         steps.append(f"fade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2")
-    video = (v[0] + ",".join(steps) + "[polished];") if steps else ""
+    elif p.fade_s > 0 and not p.dynamic.cfg["loop"]:   # com loop, o fim emenda no 1º quadro (sem preto)
+        steps.append(f"fade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2")
+    video =(v[0] + ",".join(steps) + "[polished];") if steps else ""
     tail_label = "polished" if steps else composed_label
 
     if p.audio_path:
         audio = f"[{p.audio_index}:a]anull[final_a]"
-        return f"{video}{_video_tail(tail_label, ass_escaped, out, progress_color)};{audio}", out
+        return f"{video}{_video_tail(tail_label, ass_escaped, out, progress_color, p.dynamic)};{audio}", out
 
     a = [f"atrim=start={start_time_s}:end={end_time_s}", "asetpts=PTS-STARTPTS"]
     if sel:
@@ -213,16 +248,32 @@ def _inputs(main_video_path: str, polish: Polish | None, extra: list[str] | None
     if polish and polish.audio_path:
         polish.audio_index = inputs.count("-i")
         inputs += ["-i", polish.audio_path]
+    if polish and polish.dynamic is not None and polish.dynamic.emoji_overlays:
+        from modules import dynamic_editor
+
+        polish.dynamic.overlay_input_index = inputs.count("-i")
+        inputs += dynamic_editor.overlay_inputs(polish.dynamic)
     return inputs
 
 
-def _encode(inputs: list[str], filter_complex: str, duration_s: float, output_path: str) -> None:
+def intermediate_codec_args() -> list[str]:
+    """Arquivo intermediário (vai ser re-codificado no pós-processo): qualidade
+    quase sem perda, sem se preocupar com tamanho."""
+    if NVENC:
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "constqp", "-qp", "17", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "15", "-pix_fmt", "yuv420p"]
+
+
+def _encode(
+    inputs: list[str], filter_complex: str, duration_s: float, output_path: str, polish: "Polish | None" = None,
+) -> None:
+    codec = intermediate_codec_args() if polish is not None and polish.intermediate else codec_args(duration_s)
     _run_ffmpeg([
         "ffmpeg", "-y", *inputs,
         "-filter_complex", filter_complex,
         "-map", "[final_v]", "-map", "[final_a]",
         "-t", f"{duration_s:.3f}",
-        *codec_args(duration_s),
+        *codec,
         "-r", str(TARGET_FPS),
         "-c:a", "aac", "-b:a", "192k",
         output_path,
@@ -260,7 +311,135 @@ def render_split_screen(
     extra = ["-stream_loop", "-1", "-ss", f"{_random_offset(broll_video_path, duration_s):.2f}", "-i", broll_video_path]
     inputs = _inputs(main_video_path, polish, extra)
     tail, out = _finish_chain("stacked", start_time_s, end_time_s, polish, _escape_ass_path(ass_subtitle_path), progress_color)
-    _encode(inputs, compose + tail, out, output_path)
+    _encode(inputs, compose + tail, out, output_path, polish)
+    return RenderResult(output_path=output_path, duration_s=out)
+
+
+def render_podcast_split(
+    main_video_path: str,
+    start_time_s: float,
+    end_time_s: float,
+    full_crop_expression: str,
+    half_crop_expression: str,
+    broll_track_path: str,
+    states: list[tuple[float, float, str]],
+    ass_subtitle_path: str,
+    output_path: str,
+    progress_color: str | None = None,
+    polish: Polish | None = None,
+    watermark: str | None = None,
+    punch_windows: list[tuple[float, float]] | None = None,
+) -> RenderResult:
+    """Estilo dos cortes de podcast de GTA (referências do usuário): locutor
+    em cima + B-roll contextual embaixo, alternando com locutor em tela cheia
+    e B-roll em tela cheia a cada ~1,5-2s, legenda na emenda. Um único passe:
+    as três composições saem do mesmo decode e trocam por `overlay enable`.
+    `states` em tempo do corte original (antes do corte de silêncios)."""
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    half = TARGET_HEIGHT // 2
+    split_win = [(a, b) for a, b, s in states if s == "split"]
+    broll_win = [(a, b) for a, b, s in states if s == "broll"]
+    compose = (
+        f"[0:v]trim=start={start_time_s}:end={end_time_s},setpts=PTS-STARTPTS,split=2[ps_a][ps_b];"
+        f"[ps_a]{full_crop_expression},scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=lanczos,fps={TARGET_FPS}[sp_full0];"
+        # punch-in 100% <-> 114% em planos alternados do locutor (variedade sem efeito brega)
+        + (f"[sp_full0]split=2[pf_a][pf_b];[pf_b]crop=iw/1.14:ih/1.14,scale={TARGET_WIDTH}:{TARGET_HEIGHT}:flags=lanczos[pf_t];"
+           f"[pf_a][pf_t]overlay=0:0:enable='{_enable(punch_windows)}'[sp_full];"
+           if punch_windows else "[sp_full0]null[sp_full];") +
+        f"[ps_b]{half_crop_expression},scale={TARGET_WIDTH}:{half}:flags=lanczos,fps={TARGET_FPS}[sp_half];"
+        f"[1:v]fps={TARGET_FPS},setpts=PTS-STARTPTS,split=2[br_full][br_x];"
+        f"[br_x]crop={TARGET_WIDTH}:{half}:0:{(TARGET_HEIGHT - half) // 2}[br_half];"
+        f"[sp_half][br_half]vstack=inputs=2[split_v];"
+    )
+    label = "sp_full"
+    if split_win:
+        compose += f"[{label}][split_v]overlay=0:0:enable='{_enable(split_win)}'[ps_s];"
+        label = "ps_s"
+    else:
+        compose += "[split_v]nullsink;"
+    if broll_win:
+        compose += f"[{label}][br_full]overlay=0:0:enable='{_enable(broll_win)}'[ps_b2];"
+        label = "ps_b2"
+    else:
+        compose += "[br_full]nullsink;"
+    if watermark:
+        text = watermark.replace("'", "").replace(":", "\\:")
+        compose += (f"[{label}]drawtext=fontfile=/usr/share/fonts/truetype/vicescale/Montserrat-ExtraBold.ttf:"
+                    f"text='{text}':x=40:y=60:fontsize=38:fontcolor=white@0.85:borderw=3:bordercolor=black@0.6[ps_w];")
+        label = "ps_w"
+    compose += f"[{label}]null[pre_v];"
+    extra = ["-i", broll_track_path]
+    inputs = _inputs(main_video_path, polish, extra)
+    tail, out = _finish_chain("pre_v", start_time_s, end_time_s, polish, _escape_ass_path(ass_subtitle_path), progress_color)
+    _encode(inputs, compose + tail, out, output_path, polish)
+    return RenderResult(output_path=output_path, duration_s=out)
+
+
+def render_dark_tech(
+    main_video_path: str,
+    start_time_s: float,
+    end_time_s: float,
+    window_crop_expression: str,
+    broll_track_path: str,
+    states: list[tuple[float, float, str]],
+    punch_windows: list[tuple[float, float]],
+    layers,
+    ass_subtitle_path: str,
+    output_path: str,
+    progress_color: str | None = None,
+    polish: Polish | None = None,
+) -> RenderResult:
+    """Estética Dark Tech / Builder (skill motion-video-builder), num único passe:
+
+    - fundo grafite com grade + blocos modulares + título/badges (PNG do Playwright);
+    - janela principal 960x960 com cantos arredondados (máscara): locutor, com
+      punch-in alternado 100% <-> 114% (`punch_windows`), ou B-roll;
+    - PIP 360x360 no canto da janela: B-roll durante "split", locutor durante "broll";
+    - moldura/cantos verdes e seta curva por cima (PNG transparente).
+
+    Estados (tempo do corte original): face = só locutor; split = locutor + PIP
+    de B-roll; broll = B-roll na janela + PIP do locutor.
+    """
+    from modules import dark_tech as dt
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    raw = end_time_s - start_time_s
+    mx, my, mw, mh = dt.MAIN
+    px, py, pw, ph = dt.PIP
+    broll_win = [(a, b) for a, b, s in states if s == "broll"]
+    pip_win = [(a, b) for a, b, s in states if s in ("split", "broll")]
+
+    def on(win: list[tuple[float, float]]) -> str:
+        return _enable(win) if win else "0"
+
+    compose = (
+        f"[0:v]trim=start={start_time_s}:end={end_time_s},setpts=PTS-STARTPTS,{window_crop_expression},"
+        f"scale={mw}:{mh}:flags=lanczos,fps={TARGET_FPS},setsar=1,split=3[fa][fb][fp];"
+        f"[fb]crop=iw/1.14:ih/1.14,scale={mw}:{mh}:flags=lanczos,setsar=1[fbt];"
+        f"[fa][fbt]overlay=0:0:enable='{on(punch_windows)}'[face_main];"
+        f"[fp]scale={pw}:{ph}:flags=lanczos,setsar=1[face_pip];"
+        f"[1:v]fps={TARGET_FPS},setpts=PTS-STARTPTS,split=2[b1][b2];"
+        f"[b1]scale={mw}:{mh}:force_original_aspect_ratio=increase:flags=lanczos,crop={mw}:{mh},setsar=1[broll_main];"
+        f"[b2]scale={pw}:{ph}:force_original_aspect_ratio=increase:flags=lanczos,crop={pw}:{ph},setsar=1[broll_pip];"
+        f"[face_main][broll_main]overlay=0:0:enable='{on(broll_win)}'[win_c];"
+        f"[4:v]format=gray,fps={TARGET_FPS}[m_main];[win_c][m_main]alphamerge[win_a];"
+        f"[broll_pip][face_pip]overlay=0:0:enable='{on(broll_win)}'[pip_c];"
+        f"[5:v]format=gray,fps={TARGET_FPS}[m_pip];[pip_c][m_pip]alphamerge[pip_a];"
+        f"[2:v]fps={TARGET_FPS},format=yuv420p[bg];"
+        f"[bg][win_a]overlay={mx}:{my}:shortest=1[s1];"
+        f"[s1][3:v]overlay=0:0[s2];"
+        f"[s2][pip_a]overlay={px}:{py}:enable='{on(pip_win)}'[s3];"
+        f"[s3][6:v]overlay=0:0:enable='{on(pip_win)}',format=yuv420p[pre_v];"
+    )
+    still = ["-loop", "1", "-framerate", str(TARGET_FPS), "-t", f"{raw + 0.5:.3f}", "-i"]
+    extra = [
+        "-i", broll_track_path,
+        *still, layers.bg, *still, layers.fg, *still, layers.mask_main, *still, layers.mask_pip,
+        *still, layers.pip_frame,
+    ]
+    inputs = _inputs(main_video_path, polish, extra)
+    tail, out = _finish_chain("pre_v", start_time_s, end_time_s, polish, _escape_ass_path(ass_subtitle_path), progress_color)
+    _encode(inputs, compose + tail, out, output_path, polish)
     return RenderResult(output_path=output_path, duration_s=out)
 
 
@@ -275,18 +454,36 @@ def render_smart_face_crop(
     polish: Polish | None = None,
     zoom_windows: list[tuple[float, float, str]] | None = None,
     zoom_y: float = 0.5,
+    fit_aspect: float | None = None,
 ) -> RenderResult:
     """Vídeo original em tela cheia vertical (1080x1920), guiado pela
     expressão de crop dinâmico (rosto do locutor ou região ativa da tela)
     + legendas .ass.
+
+    `fit_aspect` (largura/altura do crop, > 9/16): enquadramento aberto — o
+    quadro largo entra inteiro, um pouco acima do centro, sobre o mesmo vídeo
+    ampliado e desfocado (rosto menor, com ombros e respiro; a legenda fica
+    na faixa de baixo, fora do rosto).
     """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     # `ffmpeg_crop_expression` vem de face_tracker.build_ffmpeg_crop_expression().
-    compose = (
-        f"[0:v]trim=start={start_time_s}:end={end_time_s},setpts=PTS-STARTPTS,"
-        f"{ffmpeg_crop_expression},"
-        f"scale={TARGET_WIDTH}:{TARGET_HEIGHT},fps={TARGET_FPS}"
-    )
+    if fit_aspect and fit_aspect > TARGET_WIDTH / TARGET_HEIGHT + 0.01:
+        fg_h = int(TARGET_WIDTH / fit_aspect) // 2 * 2
+        top = int((TARGET_HEIGHT - fg_h) * 0.40) // 2 * 2
+        compose = (
+            f"[0:v]trim=start={start_time_s}:end={end_time_s},setpts=PTS-STARTPTS,"
+            f"{ffmpeg_crop_expression},fps={TARGET_FPS},split=2[fit_a][fit_b];"
+            f"[fit_a]scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
+            f"crop={TARGET_WIDTH}:{TARGET_HEIGHT},gblur=sigma=28,eq=brightness=-0.12:saturation=0.85[fit_bg];"
+            f"[fit_b]scale={TARGET_WIDTH}:{fg_h}:flags=lanczos[fit_fg];"
+            f"[fit_bg][fit_fg]overlay=0:{top}"
+        )
+    else:
+        compose = (
+            f"[0:v]trim=start={start_time_s}:end={end_time_s},setpts=PTS-STARTPTS,"
+            f"{ffmpeg_crop_expression},"
+            f"scale={TARGET_WIDTH}:{TARGET_HEIGHT},fps={TARGET_FPS}"
+        )
     label = "pre_v"
     close = [(a, b) for a, b, k in (zoom_windows or []) if k == "close"]
     detail = [(a, b) for a, b, k in (zoom_windows or []) if k == "detail"]
@@ -306,7 +503,7 @@ def render_smart_face_crop(
         compose += "[pre_v];"
     inputs = _inputs(main_video_path, polish)
     tail, out = _finish_chain(label, start_time_s, end_time_s, polish, _escape_ass_path(ass_subtitle_path), progress_color)
-    _encode(inputs, compose + tail, out, output_path)
+    _encode(inputs, compose + tail, out, output_path, polish)
     return RenderResult(output_path=output_path, duration_s=out)
 
 
@@ -315,7 +512,7 @@ WEBCAM_PANEL_HEIGHT = TARGET_HEIGHT - SCREEN_PANEL_HEIGHT  # 660: webcam embaixo
 
 
 ZOOM_DETAIL = 1.25      # zoom no detalhe da ação (25%)
-ZOOM_CLOSE = 1.30       # close-up no rosto (30%)
+ZOOM_CLOSE = 1.12       # close-up no rosto (12%: ainda mostra os ombros)
 SHAKE = ("", "")   # camera shake desligado: no vídeo final parecia tremedeira
 
 
@@ -405,7 +602,7 @@ def render_screen_with_webcam(
 
     inputs = _inputs(main_video_path, polish)
     tail, out = _finish_chain(label, start_time_s, end_time_s, polish, _escape_ass_path(ass_subtitle_path), progress_color)
-    _encode(inputs, compose + tail, out, output_path)
+    _encode(inputs, compose + tail, out, output_path, polish)
     return RenderResult(output_path=output_path, duration_s=out)
 
 
@@ -457,7 +654,7 @@ def _render_paced_webcam(
 
     inputs = _inputs(src, polish)
     tail, out = _finish_chain(label, start, end, polish, _escape_ass_path(ass_subtitle_path), progress_color)
-    _encode(inputs, g + tail, out, output_path)
+    _encode(inputs, g + tail, out, output_path, polish)
     return RenderResult(output_path=output_path, duration_s=out)
 
 

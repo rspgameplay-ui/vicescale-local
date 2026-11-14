@@ -5,13 +5,57 @@ corte selecionado, calcular o centro de massa do rosto do locutor ativo ao
 longo do tempo, suavizar com filtro de média móvel (evita tremor de câmera)
 e gerar as coordenadas dinâmicas de crop (crop=w:h:x:y) para o FFmpeg.
 """
+import json
+import subprocess
 from dataclasses import dataclass
+from typing import Iterator
 
 import cv2
 import mediapipe as mp
 import numpy as np
 
 mp_face_detection = mp.solutions.face_detection
+
+
+def _probe(video_path: str) -> tuple[int, int, float]:
+    """(largura, altura, fps) via ffprobe."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "stream=width,height,r_frame_rate", "-of", "json", video_path],
+        capture_output=True, text=True, check=True).stdout
+    st = json.loads(out)["streams"][0]
+    num, den = (st.get("r_frame_rate") or "30/1").split("/")
+    return int(st["width"]), int(st["height"]), (float(num) / float(den or 1)) or 30.0
+
+
+def iter_small_frames(video_path: str, start_s: float, end_s: float, sample_fps: float,
+                      width: int = 640) -> Iterator[tuple[float, np.ndarray]]:
+    """Só os quadros amostrados, já em `width` px (BGR), direto do FFmpeg.
+
+    Antes o OpenCV decodificava TODOS os quadros em 1080p para usar 1 a cada 6-15:
+    num vídeo longo isso levava minutos. Aqui o FFmpeg pula direto (-ss antes do -i),
+    descarta os quadros não usados no filtro fps e reduz a resolução, num processo só.
+    """
+    src_w, src_h, _ = _probe(video_path)
+    h = max(int(round(src_h * width / max(src_w, 1) / 2)) * 2, 2)
+    dur = max(end_s - start_s, 0.0)
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{max(start_s, 0):.3f}", "-t", f"{dur:.3f}", "-i", video_path,
+           "-an", "-vf", f"fps={sample_fps},scale={width}:{h}:flags=fast_bilinear",
+           "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    frame_bytes = width * h * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=frame_bytes * 4)
+    try:
+        i = 0
+        while True:
+            buf = proc.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            yield start_s + i / sample_fps, np.frombuffer(buf, np.uint8).reshape(h, width, 3)
+            i += 1
+    finally:
+        proc.stdout.close()
+        proc.kill()
+        proc.wait()
 
 
 @dataclass
@@ -62,13 +106,10 @@ def compute_dynamic_crop(
     """Escaneia o corte [start_time_s, end_time_s] e retorna keyframes de crop 9:16
     que seguem o rosto do locutor ativo, suavizados para não tremer.
     """
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Não foi possível abrir o vídeo: {video_path}")
-
-    source_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    source_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    source_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    try:
+        source_width, source_height, _ = _probe(video_path)
+    except (subprocess.CalledProcessError, KeyError, IndexError, ValueError) as exc:
+        raise RuntimeError(f"Não foi possível abrir o vídeo: {video_path}") from exc
 
     # Dimensões do crop vertical 9:16 mantendo a altura total do vídeo original
     crop_height = source_height
@@ -77,37 +118,20 @@ def compute_dynamic_crop(
         crop_width = source_width
         crop_height = int(crop_width * target_aspect[1] / target_aspect[0])
 
-    frame_step = max(int(source_fps / sample_fps), 1)
-    start_frame = int(start_time_s * source_fps)
-    end_frame = int(end_time_s * source_fps)
-
-    cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-
     raw_centers_x: list[float] = []
     sample_times: list[float] = []
     last_known_center_x = source_width / 2.0
 
     with mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
-        frame_idx = start_frame
-        while frame_idx < end_frame:
-            ok, frame = cap.read()
-            if not ok:
-                break
-
-            if (frame_idx - start_frame) % frame_step == 0:
-                # Detecção em 640px: as coordenadas do MediaPipe são relativas,
-                # então o recorte final é o mesmo, com bem menos processamento.
-                small = cv2.resize(frame, (640, max(int(source_height * 640 / max(source_width, 1)), 1)))
-                result = detector.process(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
-                center = _detect_face_center(result, source_width, source_height)
-                if center is not None:
-                    last_known_center_x = center[0]
-                raw_centers_x.append(last_known_center_x)
-                sample_times.append(frame_idx / source_fps)
-
-            frame_idx += 1
-
-    cap.release()
+        # Detecção em 640px: as coordenadas do MediaPipe são relativas,
+        # então o recorte final é o mesmo, com bem menos processamento.
+        for t, small in iter_small_frames(video_path, start_time_s, end_time_s, sample_fps):
+            result = detector.process(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+            center = _detect_face_center(result, source_width, source_height)
+            if center is not None:
+                last_known_center_x = center[0]
+            raw_centers_x.append(last_known_center_x)
+            sample_times.append(t)
 
     if not raw_centers_x:
         # Sem detecções em todo o corte: centraliza o crop estaticamente
@@ -149,6 +173,19 @@ def _reduce_keyframes(keyframes: list[CropKeyframe]) -> list[CropKeyframe]:
         step = len(reduced) / MAX_CROP_SEGMENTS
         reduced = [reduced[int(i * step)] for i in range(MAX_CROP_SEGMENTS)] + [reduced[-1]]
     return reduced
+
+
+def widen_track(result: FaceTrackResult, factor: float) -> FaceTrackResult:
+    """Crop mais largo que 9:16 (fator x a largura), centrado no mesmo ponto:
+    usado quando o rosto é grande demais no vídeo original (webcam colada na
+    cara). O compositor encaixa esse quadro largo sobre um fundo desfocado."""
+    new_w = min(int(result.crop_width * factor) // 2 * 2, result.source_width)
+    if new_w <= result.crop_width:
+        return result
+    shift = (new_w - result.crop_width) / 2
+    kfs = [CropKeyframe(time_s=k.time_s, crop_x=int(max(0, min(result.source_width - new_w, k.crop_x - shift))),
+                        crop_y=k.crop_y) for k in result.keyframes]
+    return FaceTrackResult(new_w, result.crop_height, result.source_width, result.source_height, kfs)
 
 
 def build_ffmpeg_crop_expression(result: FaceTrackResult) -> str:
@@ -215,6 +252,43 @@ class SceneAnalysis:
     edge_map: np.ndarray | None = None         # bordas fixas médias (HUD) em escala ANALYSIS_WIDTH
     analysis_scale: float = 1.0
     activity_y: float = 0.5                    # altura média da ação (0 = topo, 1 = base)
+    face_boxes: list[tuple[float, float, float, float]] | None = None  # (x, y, w, h) relativos
+    row_profile: np.ndarray | None = None      # movimento por linha (0 = topo), soma 1
+
+
+# Faixas de legenda na saída 1080x1920 (frações da altura), já respeitando a
+# safe zone do Shorts/Reels/TikTok: nada abaixo de ~80% (título, botões,
+# barra) nem acima de ~10% (busca/abas).
+CAPTION_BANDS = {
+    "bottom_third": (0.66, 0.80),
+    "top": (0.12, 0.27),
+    "center": (0.42, 0.58),
+}
+
+
+def caption_position(scene: "SceneAnalysis") -> tuple[str, dict[str, float]]:
+    """Escolhe onde a legenda tampa MENOS conteúdo: rosto (peso alto, com
+    margem para queixo/testa) + movimento/ação por linha (saliency de
+    movimento). Preferência leve pelo terço inferior; centro só se as outras
+    faixas estiverem tomadas. Retorna (posição, custos por faixa)."""
+    cost: dict[str, float] = {}
+    profile = scene.row_profile
+    faces = scene.face_boxes or []
+    for name, (a, b) in CAPTION_BANDS.items():
+        c = 0.0
+        if profile is not None and profile.size:
+            n = profile.size
+            c += float(profile[int(a * n):max(int(b * n), int(a * n) + 1)].sum())
+        if faces:
+            hits = 0
+            for _, fy, _, fh in faces:
+                top, bot = fy - fh * 0.35, fy + fh * 1.35   # testa e queixo/ombros
+                if bot > a and top < b:
+                    hits += min(bot, b) - max(top, a)
+            c += 3.0 * hits / len(faces) / (b - a)
+        c += {"bottom_third": 0.0, "top": 0.06, "center": 0.18}[name]
+        cost[name] = round(c, 3)
+    return min(cost, key=cost.get), cost
 
 
 def _expand_webcam_rect(face_boxes: list[tuple[float, float, float, float]], src_w: int, src_h: int) -> Rect:
@@ -261,18 +335,11 @@ def analyze_scene(
       que segue a região ativa da tela.
     - talking_head: rosto grande -> face tracking clássico.
     """
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Não foi possível abrir o vídeo: {video_path}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    try:
+        src_w, src_h, _ = _probe(video_path)
+    except (subprocess.CalledProcessError, KeyError, IndexError, ValueError) as exc:
+        raise RuntimeError(f"Não foi possível abrir o vídeo: {video_path}") from exc
     scale = ANALYSIS_WIDTH / max(src_w, 1)
-    small_size = (ANALYSIS_WIDTH, max(int(src_h * scale), 1))
-
-    step = max(int(fps / sample_fps), 1)
-    start_f, end_f = int(start_time_s * fps), int(end_time_s * fps)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
 
     face_boxes: list[tuple[float, float, float, float]] = []
     diffs: list[np.ndarray] = []
@@ -280,19 +347,10 @@ def analyze_scene(
     edge_density: list[float] = []
     prev_gray = None
     edge_acc = None
+    row_acc = None
 
     with mp_face_detection.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
-        idx = start_f
-        while idx < end_f:
-            if (idx - start_f) % step != 0:
-                if not cap.grab():
-                    break
-                idx += 1
-                continue
-            ok, frame = cap.read()
-            if not ok:
-                break
-            small = cv2.resize(frame, small_size, interpolation=cv2.INTER_AREA)
+        for t, small in iter_small_frames(video_path, start_time_s, end_time_s, sample_fps, ANALYSIS_WIDTH):
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             res = detector.process(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
             if res.detections:
@@ -303,12 +361,12 @@ def analyze_scene(
             edge_acc = edges.astype(np.float32) if edge_acc is None else edge_acc + edges
             if prev_gray is not None:
                 diffs.append((cv2.absdiff(gray, prev_gray) > 18).astype(np.float32))
+                r = diffs[-1].sum(axis=1)
+                row_acc = r if row_acc is None else row_acc + r
             else:
                 diffs.append(np.zeros_like(gray, dtype=np.float32))
             prev_gray = gray
-            times.append(idx / fps)
-            idx += 1
-    cap.release()
+            times.append(t)
 
     n = max(len(times), 1)
     presence = len(face_boxes) / n
@@ -379,6 +437,8 @@ def analyze_scene(
         kind, src_w, src_h, webcam, activity_track, face_track, activity,
         full_track=full_track, is_gameplay=is_gameplay, edge_map=edge_map, analysis_scale=scale,
         activity_y=float(np.median(ys)) if ys else 0.5,
+        face_boxes=face_boxes or None,
+        row_profile=(row_acc / row_acc.sum()) if row_acc is not None and row_acc.sum() > 0 else None,
     )
 
 

@@ -65,13 +65,26 @@ def transcribe_audio(audio_path: str, language: str | None = None) -> Transcript
     model = _get_model()
 
     try:
-        segments, info = model.transcribe(
-            audio_path,
-            language=language,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 500},
-        )
+        if model.model.device == "cuda":
+            # Batched (faster-whisper >= 1.1): transcreve vários trechos de voz em
+            # paralelo na GPU, ~3x mais rápido em vídeos de 5-20 min. Na CPU o
+            # ganho some e custa RAM, então só na GPU.
+            from faster_whisper import BatchedInferencePipeline
+
+            segments, info = BatchedInferencePipeline(model=model).transcribe(
+                audio_path,
+                language=language,
+                word_timestamps=True,
+                batch_size=settings.whisper_batch_size,
+            )
+        else:
+            segments, info = model.transcribe(
+                audio_path,
+                language=language,
+                word_timestamps=True,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 500},
+            )
         segments = list(segments)
     except ValueError:
         # O filtro de voz (VAD) descartou o áudio inteiro e a detecção de idioma

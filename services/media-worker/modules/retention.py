@@ -82,24 +82,127 @@ def _has_action(activity: list[tuple[float, float]] | None, a: float, b: float) 
     return bool(activity) and any(a <= t <= b and level >= ACTION_LEVEL for t, level in activity)
 
 
+_RETAKE_CUE_RE = re.compile(
+    r"^(deixa eu (falar|repetir|come[çc]ar) de novo|vou (repetir|falar de novo)|pera[ií]?|calma[, ]+calma|"
+    r"n[ãa]o[, ]+(pera|calma|espera)|corta (essa|isso))$", re.IGNORECASE,
+)
+
+
+def _norm(word: str) -> str:
+    return re.sub(r"[^\wà-ú]", "", word.lower())
+
+
+def retake_intervals(words: list[dict], start: float, end: float, ngram: int = 3,
+                     max_gap_s: float = 8.0) -> list[tuple[float, float]]:
+    """Falsos começos e retakes (skill motion-video-builder, 1.2): quando as
+    mesmas `ngram` palavras reaparecem logo adiante ("o GTA 6 vai... o GTA 6
+    vai sair em 2026"), o trecho do primeiro take até o começo do segundo sai —
+    fica só o ÚLTIMO take. Pedidos explícitos ("deixa eu falar de novo",
+    "pera") também saem. Intervalos relativos ao início do corte."""
+    ws = [w for w in words if start * 1000 <= w["start_ms"] < end * 1000 and not is_filler(w)]
+    toks = [_norm(w["word"]) for w in ws]
+    cut: list[tuple[float, float]] = []
+    i = 0
+    while i < len(ws) - ngram:
+        key = toks[i:i + ngram]
+        if all(len(t) > 0 for t in key):
+            for j in range(i + 1, min(i + 20, len(ws) - ngram + 1)):
+                if (ws[j]["start_ms"] - ws[i]["start_ms"]) / 1000 > max_gap_s:
+                    break
+                if toks[j:j + ngram] == key:
+                    a = ws[i]["start_ms"] / 1000 - start - 0.03
+                    b = ws[j]["start_ms"] / 1000 - start - 0.03
+                    if 0.25 < b - a <= max_gap_s:
+                        cut.append((max(0.0, a), b))
+                        i = j - 1
+                    break
+        i += 1
+    # pedidos explícitos de refazer (2 a 5 palavras seguidas)
+    for k in range(len(ws)):
+        for n in (5, 4, 3, 2):
+            phrase = " ".join(w["word"] for w in ws[k:k + n]).strip(" ,.!?").lower()
+            if k + n <= len(ws) and _RETAKE_CUE_RE.match(phrase):
+                cut.append((max(0.0, ws[k]["start_ms"] / 1000 - start - 0.03), ws[k + n - 1]["end_ms"] / 1000 - start + 0.05))
+                break
+    return sorted(cut)
+
+
+def audible_gaps(wav_path: str, start: float, end: float, hop_s: float = 0.05,
+                 over_floor_db: float = 10.0) -> list[tuple[float, float]]:
+    """Trechos com som relevante (risada, reação, respiração dramática):
+    RMS > piso de ruído da gravação + 10 dB (skill 1.2), relativos ao corte.
+    Usado para NÃO cortar essas pausas às cegas por limiar fixo."""
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        info = sf.info(wav_path)
+        sr = info.samplerate
+        data, _ = sf.read(wav_path, start=int(start * sr), stop=int(end * sr), dtype="float32", always_2d=True)
+    except Exception:  # noqa: BLE001 - sem áudio legível: não protege nada
+        return []
+    mono = data.mean(axis=1)
+    hop = max(int(hop_s * sr), 1)
+    n = len(mono) // hop
+    if n < 4:
+        return []
+    frames = mono[: n * hop].reshape(n, hop)
+    db = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1)) + 1e-9)
+    floor = float(np.percentile(db, 10))
+    # piso + 10 dB (skill) e perto do nível da fala: risada/reação, não chiado nem trilha de fundo
+    thr = max(floor + over_floor_db, float(np.percentile(db, 60)) - 12.0)
+    loud = db > thr
+    out, s0 = [], None
+    for k, on in enumerate(loud):
+        if on and s0 is None:
+            s0 = k
+        elif not on and s0 is not None:
+            out.append((s0 * hop_s, k * hop_s))
+            s0 = None
+    if s0 is not None:
+        out.append((s0 * hop_s, n * hop_s))
+    return out
+
+
+def _audible_ratio(audible: list[tuple[float, float]] | None, a: float, b: float) -> float:
+    if not audible or b <= a:
+        return 0.0
+    cov = sum(max(0.0, min(b, y) - max(a, x)) for x, y in audible)
+    return cov / (b - a)
+
+
+PROTECT_GAP_MAX_S = 1.2   # pausa com som (risada/reação) até isso fica; mais longa é cortada
+
+
 def keep_intervals(
-    words: list[dict], start: float, end: float, activity: list[tuple[float, float]] | None = None
+    words: list[dict], start: float, end: float, activity: list[tuple[float, float]] | None = None,
+    max_pause: float = MAX_PAUSE_S, pad: float = SPEECH_PAD_S,
+    audible: list[tuple[float, float]] | None = None,
 ) -> list[tuple[float, float]]:
     """Intervalos (relativos ao início do corte) que FICAM no vídeo: a fala,
     sem pausas > 0,3s nem hesitações. Pausa na fala COM ação na tela (a
     jogada explodindo enquanto o criador fica quieto) é mantida; pausa sem
-    ação (loading, caminhada vazia, tela parada) é cortada."""
+    ação (loading, caminhada vazia, tela parada) é cortada.
+
+    `max_pause`/`pad` menores = jump cuts mais agressivos (intensidade
+    dynamic/insane do dynamic_editor: tira até os respiros entre frases)."""
+    SPEECH_PAD = pad
     ws = [w for w in words if start * 1000 <= w["start_ms"] < end * 1000 and not is_filler(w)]
     span = end - start
     if not ws:
         return [(0.0, span)]
     out: list[list[float]] = []
     for w in ws:
-        s = max(0.0, w["start_ms"] / 1000 - start - SPEECH_PAD_S)
-        e = min(span, min(w["end_ms"], end * 1000) / 1000 - start + SPEECH_PAD_S)
+        s = max(0.0, w["start_ms"] / 1000 - start - SPEECH_PAD)
+        e = min(span, min(w["end_ms"], end * 1000) / 1000 - start + SPEECH_PAD)
         if e <= s:
             continue
-        gap_ok = out and (s - out[-1][1] <= MAX_PAUSE_S - 2 * SPEECH_PAD_S or _has_action(activity, out[-1][1], s))
+        gap = s - out[-1][1] if out else 0.0
+        gap_ok = out and (
+            gap <= max_pause - 2 * SPEECH_PAD or _has_action(activity, out[-1][1], s)
+            # risada/reação audível na pausa (acima do piso de ruído): não corta
+            or (gap <= PROTECT_GAP_MAX_S and _audible_ratio(audible, out[-1][1], s) >= 0.5)
+        )
         if gap_ok:
             out[-1][1] = max(out[-1][1], e)
         else:
@@ -129,6 +232,125 @@ def remap_words(words_rel: list[dict], intervals: list[tuple[float, float]]) -> 
         e = map_time(w["end_ms"] / 1000, intervals)
         if e - s > 0.02:
             out.append({**w, "start_ms": int(s * 1000), "end_ms": int(e * 1000)})
+    return out
+
+
+import re as _re
+import subprocess as _sp
+
+# Fala de vinheta/abertura/encerramento/patrocínio: a frase inteira sai do corte.
+JUNK_SPEECH_RE = _re.compile(
+    r"(fala,? galera|e a[ií],? galera|ol[áa],? galera|veio galera|bem[- ]vindos? (ao|a) (canal|mais um)|"
+    r"se inscrev|inscreva|ativ[ae] o sininho|deixa (o|seu) like|deix[ae] (o )?joinha|link na descri|"
+    r"patroc[ií]n|cupom|c[óo]digo promocional|esse v[íi]deo [ée] (um )?oferecimento|"
+    r"at[ée] a pr[óo]xima|valeu,? galera|tchau,? galera|fui!|beijo,? galera|segue (a gente|l[áa]) no)",
+    _re.IGNORECASE,
+)
+
+
+def _parse_detect(stderr: str, key_start: str, key_end: str, span: float) -> list[tuple[float, float]]:
+    out, cur = [], None
+    for line in stderr.splitlines():
+        m = _re.search(key_start + r":\s*([\d.]+)", line)
+        if m:
+            cur = float(m.group(1))
+        m = _re.search(key_end + r":\s*([\d.]+)", line)
+        if m and cur is not None:
+            out.append((cur, float(m.group(1))))
+            cur = None
+    if cur is not None:
+        out.append((cur, span))
+    return out
+
+
+def _ffmpeg_detect(src: str, start: float, end: float, vf: str, key_start: str, key_end: str) -> list[tuple[float, float]]:
+    r = _sp.run(["ffmpeg", "-hide_banner", "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", src,
+                 "-vf", vf, "-an", "-f", "null", "-"], capture_output=True, text=True)
+    out, cur = [], None
+    for line in r.stderr.splitlines():
+        m = _re.search(key_start + r":\s*([\d.]+)", line)
+        if m:
+            cur = float(m.group(1))
+        m = _re.search(key_end + r":\s*([\d.]+)", line)
+        if m and cur is not None:
+            out.append((cur, float(m.group(1))))
+            cur = None
+    if cur is not None:
+        out.append((cur, end - start))
+    return out
+
+
+def junk_intervals(src: str, start: float, end: float, words: list[dict]) -> list[tuple[float, float, str]]:
+    """Trechos para jogar fora (relativos ao corte): tela preta (blackdetect),
+    tela congelada/vinheta parada (freezedetect) e frases de abertura,
+    encerramento, branding ou patrocínio. Retorna (a, b, motivo)."""
+    junk: list[tuple[float, float, str]] = []
+    try:
+        # UM decode para os dois detectores (5 fps em 160px bastam para tela preta/parada)
+        r = _sp.run(["ffmpeg", "-hide_banner", "-hwaccel", "auto",
+                     "-ss", f"{start:.3f}", "-to", f"{end:.3f}", "-i", src, "-vf",
+                     "fps=5,scale=160:-2,blackdetect=d=0.25:pix_th=0.12,freezedetect=n=-55dB:d=1.6",
+                     "-an", "-f", "null", "-"], capture_output=True, text=True)
+        for a, b in _parse_detect(r.stderr, "black_start", "black_end", end - start):
+            junk.append((a, b, "tela preta"))
+        for a, b in _parse_detect(r.stderr, "lavfi.freezedetect.freeze_start", "lavfi.freezedetect.freeze_end", end - start):
+            junk.append((a, b, "tela parada"))
+    except Exception as exc:  # noqa: BLE001 - detecção é melhoria
+        print(f"[retention] blackdetect/freezedetect falhou: {exc}")
+    # frases de vinheta: a frase toda (pontuação ou pausa > 0,6s)
+    ws = [w for w in words if start * 1000 <= w["start_ms"] < end * 1000]
+    sent: list[dict] = []
+    for i, w in enumerate(ws):
+        sent.append(w)
+        nxt = ws[i + 1] if i + 1 < len(ws) else None
+        if nxt is None or w["word"].rstrip().endswith((".", "!", "?")) or nxt["start_ms"] - w["end_ms"] > 600:
+            text = " ".join(x["word"].strip() for x in sent)
+            if JUNK_SPEECH_RE.search(text):
+                junk.append((sent[0]["start_ms"] / 1000 - start - 0.1, sent[-1]["end_ms"] / 1000 - start + 0.15,
+                             f"vinheta: {text[:60]}"))
+            sent = []
+    return [(max(0.0, a), min(end - start, b), why) for a, b, why in junk if b - a > 0.15]
+
+
+def subtract_intervals(keep: list[tuple[float, float]], junk: list[tuple[float, float, str]],
+                       min_piece: float = 0.25) -> list[tuple[float, float]]:
+    out = list(keep)
+    for ja, jb, _ in junk:
+        nxt = []
+        for a, b in out:
+            if jb <= a or ja >= b:
+                nxt.append((a, b))
+                continue
+            if ja - a >= min_piece:
+                nxt.append((a, ja))
+            if b - jb >= min_piece:
+                nxt.append((jb, b))
+        out = nxt
+    return out
+
+
+def cap_at_sentence(keep: list[tuple[float, float]], words_rel: list[dict], max_total: float) -> list[tuple[float, float]]:
+    """Teto duro de duração, cortando no fim da última frase que cabe (nunca
+    no meio de uma palavra). `words_rel` em tempo relativo ao corte (ms)."""
+    if kept_duration(keep) <= max_total:
+        return keep
+    # tempo de saída -> tempo do corte
+    acc, limit_src = 0.0, keep[-1][1]
+    for a, b in keep:
+        if acc + (b - a) >= max_total:
+            limit_src = a + (max_total - acc)
+            break
+        acc += b - a
+    ends = [w["end_ms"] / 1000 for w in words_rel
+            if w["end_ms"] / 1000 <= limit_src and w["word"].rstrip().endswith((".", "!", "?"))]
+    any_end = [w["end_ms"] / 1000 for w in words_rel if w["end_ms"] / 1000 <= limit_src]
+    cut = ends[-1] + 0.25 if ends and limit_src - ends[-1] < 15 else ((any_end[-1] + 0.2) if any_end else limit_src)
+    cut = min(cut, limit_src)
+    out = []
+    for a, b in keep:
+        if a >= cut:
+            break
+        out.append((a, min(b, cut)))
     return out
 
 
