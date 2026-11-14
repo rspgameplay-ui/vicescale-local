@@ -1,0 +1,81 @@
+# Worker GPU — AWS EC2 g4dn.xlarge (NVIDIA T4 16 GB, x86_64), spot, ligado sob demanda.
+#
+#   docker compose -f docker-compose.gpu.yml --env-file .env.gpu up -d --build
+#
+# Pré-requisitos na instância: driver NVIDIA + NVIDIA Container Toolkit (AMI
+# "Deep Learning Base GPU" já vem pronta) e Tailscale conectado à Oracle.
+#
+# Consome só a fila `gpu` do Redis que mora na Oracle. Não roda beat nem Redis:
+# a instância pode ser desligada a qualquer momento (spot) — com task_acks_late e
+# task_reject_on_worker_lost, o job interrompido volta para a fila.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: vicescale_ollama
+    restart: unless-stopped
+    environment:
+      - OLLAMA_KEEP_ALIVE=10m
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_PARALLEL=1
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  media-worker-gpu:
+    build:
+      context: ./services/media-worker
+      dockerfile: Dockerfile
+    image: vicescale-media-worker:latest
+    container_name: vicescale_media_worker_gpu
+    restart: unless-stopped
+    env_file:
+      - .env.gpu
+    environment:
+      - WORKER_ROLE=gpu
+      # Broker = Redis da Oracle, pelo IP do Tailscale (definido em .env.gpu).
+      - REDIS_URL=${CONTROL_REDIS_URL:?defina CONTROL_REDIS_URL}/0
+      - CELERY_BROKER_URL=${CONTROL_REDIS_URL}/0
+      - CELERY_RESULT_BACKEND=${CONTROL_REDIS_URL}/1
+      - OLLAMA_BASE_URL=http://ollama:11434
+      # XTTS pede aceite da licença CPML via input() — trava a task sem isso.
+      - COQUI_TOS_AGREED=1
+      # "video" libera o NVENC (encoder da GPU) dentro do container.
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
+      # Com 16 GB de VRAM a T4 aguenta modelos maiores que a RTX 3050 de 4 GB.
+      - WHISPER_MODEL_SIZE=${WHISPER_MODEL_SIZE:-large-v3}
+      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-float16}
+      - WHISPER_BATCH_SIZE=${WHISPER_BATCH_SIZE:-16}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
+      - AUTO_PUBLISH=0
+      # O master em qualidade cheia sobe para o bucket `masters` (o disco desta
+      # instância não chega ao PC); o publicador baixa de lá.
+      - MASTERS_TO_STORAGE=1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    depends_on:
+      - ollama
+    volumes:
+      - worker_tmp:/tmp/vicescale
+      # Whisper/XTTS baixados uma vez só (ficam no EBS entre ligar/desligar).
+      - model_cache:/root/.cache
+      - tts_models:/root/.local/share/tts
+    # Sem -B (sem beat) e só a fila gpu. concurrency=1: um job por vez na GPU.
+    command: ["celery", "-A", "celery_app", "worker", "-Q", "gpu", "--loglevel=info", "--concurrency=1", "--max-memory-per-child=6000000"]
+
+volumes:
+  ollama_data:
+  worker_tmp:
+  model_cache:
+  tts_models:

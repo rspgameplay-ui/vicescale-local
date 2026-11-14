@@ -6,9 +6,10 @@ Reels na melhor qualidade MP4 disponível, e extrai a faixa de áudio em WAV
 """
 import json
 import os
+import shutil
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import yt_dlp
 
@@ -25,6 +26,8 @@ class DownloadResult:
     uploader: str = ""        # canal/autor original (crédito)
     webpage_url: str = ""
     platform: str = ""
+    partial: bool = False     # só áudio baixado; vídeo vem por trecho (download_section)
+    source_url: str = ""
 
 
 def _save_meta(out_dir: str, info: dict) -> dict:
@@ -67,6 +70,65 @@ def _job_dir(job_id: str) -> str:
     return path
 
 
+SOURCE_MARKER = "source_url.txt"
+_CACHE_FILES = ("source.mp4", "audio_16k_mono.wav")
+
+
+def _write_source_marker(out_dir: str, source_url: str) -> None:
+    try:
+        with open(os.path.join(out_dir, SOURCE_MARKER), "w", encoding="utf-8") as fh:
+            fh.write(source_url.strip())
+    except OSError:
+        pass
+
+
+def _link_from_cache(source_url: str, out_dir: str) -> bool:
+    """Procura outro job na pasta temporária com o mesmo vídeo de origem
+    (marcador `source_url.txt`) e cria hardlinks de source.mp4 + WAV aqui.
+    Os metadados (crédito do autor) são copiados junto."""
+    root = settings.media_worker_tmp_dir
+    url = source_url.strip()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return False
+    for name in names:
+        other = os.path.join(root, name)
+        if os.path.abspath(other) == os.path.abspath(out_dir):
+            continue
+        marker = os.path.join(other, SOURCE_MARKER)
+        try:
+            with open(marker, encoding="utf-8") as fh:
+                if fh.read().strip() != url:
+                    continue
+        except OSError:
+            continue
+        if not all(os.path.exists(os.path.join(other, f)) for f in _CACHE_FILES):
+            continue
+        try:
+            for f in _CACHE_FILES:
+                src, dst = os.path.join(other, f), os.path.join(out_dir, f)
+                if not os.path.exists(dst):
+                    os.link(src, dst)
+                    # Renova o mtime: o cleanup de 24h olha a data dos arquivos.
+                    os.utime(dst)
+            # meta.json é regravado no lugar (_save_meta): cópia, não hardlink.
+            meta_src = os.path.join(other, "meta.json")
+            if os.path.exists(meta_src) and not os.path.exists(os.path.join(out_dir, "meta.json")):
+                shutil.copyfile(meta_src, os.path.join(out_dir, "meta.json"))
+            _write_source_marker(out_dir, url)
+            return True
+        except OSError:
+            # Link falhou (outro filesystem/arquivo sumiu no meio): baixa normalmente.
+            for f in _CACHE_FILES:
+                try:
+                    os.remove(os.path.join(out_dir, f))
+                except OSError:
+                    pass
+            return False
+    return False
+
+
 def download_source_video(source_url: str, job_id: str | None = None) -> DownloadResult:
     """Baixa o vídeo de origem (YouTube/TikTok/Twitch/Kick/Instagram) via yt-dlp.
 
@@ -100,6 +162,11 @@ def download_source_video(source_url: str, job_id: str | None = None) -> Downloa
 
     if source_url.startswith(UPLOAD_SCHEME):
         return _use_uploaded_file(source_url, out_dir)
+
+    # Mesma URL já baixada por outro job (Multiplicador, re-render, novo corte do
+    # mesmo vídeo): reaproveita via hardlink — zero download e zero espaço extra.
+    if _link_from_cache(source_url, out_dir):
+        return download_source_video(source_url, job_id)
 
     ydl_opts = {
         # Prioriza explicitamente o codec H.264 (avc1): é o único que o
@@ -143,6 +210,7 @@ def download_source_video(source_url: str, job_id: str | None = None) -> Downloa
 
     audio_path = extract_audio_wav(video_path, out_dir)
     meta = _save_meta(out_dir, info)
+    _write_source_marker(out_dir, source_url)
 
     return DownloadResult(
         video_path=video_path,
@@ -179,6 +247,162 @@ def _download_with_session(source_url: str, ydl_opts: dict, original_error: str)
             os.remove(cookies)
 
 
+# ---------------------------------------------------------------------------
+# Download parcial (Auto-Clipper): áudio primeiro, vídeo só dos trechos escolhidos
+# ---------------------------------------------------------------------------
+AUDIO_FILE = "source_audio.m4a"
+SECTION_MARGIN_S = 2.0
+
+
+def _find_cached(source_url: str, filename: str, out_dir: str) -> str | None:
+    """Arquivo `filename` já baixado por outro job da mesma URL (marcador
+    source_url.txt). Hardlink para cá; None se não houver."""
+    root = settings.media_worker_tmp_dir
+    url = source_url.strip()
+    dst = os.path.join(out_dir, filename)
+    if os.path.exists(dst):
+        return dst
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return None
+    for name in names:
+        other = os.path.join(root, name)
+        if os.path.abspath(other) == os.path.abspath(out_dir):
+            continue
+        try:
+            with open(os.path.join(other, SOURCE_MARKER), encoding="utf-8") as fh:
+                if fh.read().strip() != url:
+                    continue
+        except OSError:
+            continue
+        src = os.path.join(other, filename)
+        if not os.path.exists(src):
+            continue
+        try:
+            os.link(src, dst)
+            os.utime(dst)
+            return dst
+        except OSError:
+            return None
+    return None
+
+
+def download_source_audio(source_url: str, job_id: str | None = None) -> DownloadResult:
+    """Só o áudio (bestaudio) + WAV 16kHz: é tudo que a transcrição e o
+    viral_brain precisam. Se o vídeo inteiro já estiver em cache (este job ou
+    outro da mesma URL), devolve o resultado completo (partial=False)."""
+    job_id = job_id or str(uuid.uuid4())
+    out_dir = _job_dir(job_id)
+    if not source_url.startswith("http"):
+        return download_source_video(source_url, job_id)
+    if (os.path.exists(os.path.join(out_dir, "source.mp4")) and os.path.exists(os.path.join(out_dir, "audio_16k_mono.wav"))) \
+            or _link_from_cache(source_url, out_dir):
+        return download_source_video(source_url, job_id)
+
+    audio_file = os.path.join(out_dir, AUDIO_FILE)
+    wav = os.path.join(out_dir, "audio_16k_mono.wav")
+    meta = _load_meta(out_dir)
+    if _find_cached(source_url, AUDIO_FILE, out_dir) and (os.path.exists(wav) or _find_cached(source_url, "audio_16k_mono.wav", out_dir)):
+        if not meta:
+            src_meta = None
+            for name in os.listdir(settings.media_worker_tmp_dir):
+                cand = os.path.join(settings.media_worker_tmp_dir, name, "meta.json")
+                if os.path.exists(cand) and _find_marker(name) == source_url.strip():
+                    src_meta = cand
+                    break
+            if src_meta:
+                shutil.copyfile(src_meta, os.path.join(out_dir, "meta.json"))
+                meta = _load_meta(out_dir)
+        _write_source_marker(out_dir, source_url)
+        return DownloadResult(
+            video_path="", audio_path=wav, title=meta.get("title", ""), duration=_probe_duration(audio_file),
+            job_dir=out_dir, uploader=meta.get("uploader_id") or meta.get("uploader", ""),
+            webpage_url=meta.get("webpage_url", ""), platform=meta.get("platform", ""),
+            partial=True, source_url=source_url,
+        )
+
+    opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio/best",
+        "outtmpl": os.path.join(out_dir, "source_audio.%(ext)s"),
+        "noplaylist": True, "quiet": True, "no_warnings": True, "retries": 3,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(source_url, download=True)
+    except yt_dlp.utils.DownloadError as exc:
+        msg = str(exc)
+        if not any(k in msg for k in ("Sign in", "age", "cookies", "login", "private")):
+            raise DownloadError(f"Falha ao baixar o áudio de {source_url}: {exc}") from exc
+        info = _download_with_session(source_url, opts, msg)
+    got = [f for f in os.listdir(out_dir) if f.startswith("source_audio.")]
+    if not got:
+        raise DownloadError("yt-dlp não produziu o arquivo de áudio")
+    if got[0] != AUDIO_FILE:
+        # outro container (webm/opus): remuxa para .m4a não dá sempre; converte para AAC
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", os.path.join(out_dir, got[0]), "-vn",
+                            "-c:a", "aac", "-b:a", "192k", audio_file], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise DownloadError(f"ffmpeg falhou ao converter o áudio: {r.stderr[-800:]}")
+        os.remove(os.path.join(out_dir, got[0]))
+    extract_audio_wav(audio_file, out_dir)
+    meta = _save_meta(out_dir, info)
+    _write_source_marker(out_dir, source_url)
+    return DownloadResult(
+        video_path="", audio_path=wav, title=info.get("title", "untitled"),
+        duration=float(info.get("duration") or 0.0) or _probe_duration(audio_file), job_dir=out_dir,
+        uploader=meta.get("uploader_id") or meta.get("uploader", ""), webpage_url=meta.get("webpage_url", ""),
+        platform=meta.get("platform", ""), partial=True, source_url=source_url,
+    )
+
+
+def _find_marker(job_name: str) -> str:
+    try:
+        with open(os.path.join(settings.media_worker_tmp_dir, job_name, SOURCE_MARKER), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def download_section(result: DownloadResult, start: float, end: float,
+                     margin: float = SECTION_MARGIN_S) -> tuple[DownloadResult, float]:
+    """Baixa só o trecho [start-margin, end+margin] do vídeo (yt-dlp
+    download_ranges + force_keyframes_at_cuts: começa exatamente no corte).
+    Retorna (DownloadResult apontando para o trecho, offset em segundos):
+    tempos do vídeo original - offset = tempos dentro do trecho.
+    Sem download parcial (vídeo inteiro já baixado), devolve (result, 0)."""
+    if not result.partial:
+        return result, 0.0
+    a = max(0.0, start - margin)
+    b = end + margin
+    if result.duration:
+        b = min(b, result.duration)
+    name = f"section_{a:.1f}_{b:.1f}.mp4"
+    path = os.path.join(result.job_dir, name)
+    if not os.path.exists(path) and not _find_cached(result.source_url, name, result.job_dir):
+        tmpl = os.path.join(result.job_dir, f"section_{a:.1f}_{b:.1f}.part.%(ext)s")
+        opts = {
+            "format": "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[vcodec^=avc1]/bv*+ba/b",
+            "outtmpl": tmpl, "merge_output_format": "mp4", "noplaylist": True, "quiet": True,
+            "no_warnings": True, "retries": 3,
+            "download_ranges": yt_dlp.utils.download_range_func(None, [(a, b)]),
+            "force_keyframes_at_cuts": True,
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.extract_info(result.source_url, download=True)
+        except yt_dlp.utils.DownloadError as exc:
+            msg = str(exc)
+            if not any(k in msg for k in ("Sign in", "age", "cookies", "login", "private")):
+                raise DownloadError(f"Falha ao baixar o trecho {a:.0f}-{b:.0f}s: {exc}") from exc
+            _download_with_session(result.source_url, opts, msg)
+        got = [f for f in os.listdir(result.job_dir) if f.startswith(f"section_{a:.1f}_{b:.1f}.part.")]
+        if not got:
+            raise DownloadError(f"yt-dlp não produziu o trecho {a:.0f}-{b:.0f}s")
+        os.replace(os.path.join(result.job_dir, got[0]), path)
+    return replace(result, video_path=path, duration=_probe_duration(path), partial=False), a
+
+
 UPLOAD_SCHEME = "upload://"
 UPLOADS_DIR_NAME = "uploads"
 
@@ -204,7 +428,18 @@ def _use_uploaded_file(source_url: str, out_dir: str) -> DownloadResult:
     file_id = os.path.basename(source_url[len(UPLOAD_SCHEME):])
     uploaded = os.path.join(uploads_dir(), file_id)
     if not os.path.exists(uploaded):
-        raise DownloadError("Arquivo enviado não encontrado (uploads expiram em 7 dias). Envie o vídeo de novo.")
+        # Na nuvem o upload chega na stack de controle (Oracle), que o guarda no
+        # Storage: o worker GPU busca de lá e reaproveita o arquivo nos próximos jobs.
+        import supabase_client
+
+        try:
+            supabase_client.download_file_streaming(
+                supabase_client.RAW_SOURCES_BUCKET, f"{supabase_client.UPLOADS_PREFIX}/{file_id}", uploaded)
+        except supabase_client.StorageObjectNotFound:
+            raise DownloadError(
+                "Arquivo enviado não encontrado (uploads expiram em 7 dias). Envie o vídeo de novo.") from None
+        except Exception as exc:  # noqa: BLE001 - rede/Storage fora do ar
+            raise DownloadError(f"Não consegui buscar o vídeo enviado no Storage: {exc}") from exc
     video_path = os.path.join(out_dir, "source.mp4")
     if _video_codec(uploaded) == "h264" and uploaded.lower().endswith(".mp4"):
         if not os.path.exists(video_path):

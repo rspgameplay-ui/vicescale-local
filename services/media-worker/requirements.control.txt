@@ -1,0 +1,22 @@
+# Stack de controle (Oracle, arm64, 24/7): API FastAPI, Celery beat e publicação.
+# SEM torch, Whisper, TTS, Demucs nem mediapipe — esses ficam no worker GPU
+# (requirements.txt). Mantenha as versões iguais às de requirements.txt.
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+celery==5.4.0
+redis==6.2.0
+pydantic>=2.9.2,<3
+pydantic-settings>=2.5.2,<3
+httpx>=0.27.2
+python-dotenv==1.0.1
+
+# Rotas /search, /repost/*: busca de metadados e download leve.
+yt-dlp>=2025.1.1
+
+# modules/thumbnail_and_publisher.py (importado pela publicação)
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+Pillow==10.4.0
+playwright==1.47.0
+
+supabase>=2.18.0

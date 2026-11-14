@@ -50,14 +50,19 @@ services:
       - ollama
     ports:
       - "8000:8000"
-    # O código fica DENTRO da imagem (COPY no Dockerfile): o projeto mora no
-    # Google Drive (H:) e o Docker não enxerga drives virtuais. Depois de
-    # mudar o Python: docker compose up -d --build media-worker-api media-worker-celery
+    # A imagem só tem as dependências; o código vem do volume C:/ViceScale/build/media-worker
+    # (o Docker não enxerga o Google Drive H:). Depois de mudar o Python: rebuild-worker.ps1
+    # (sincroniza e reinicia em segundos; só reconstrói se requirements.txt/Dockerfile mudarem).
     volumes:
+      # Código montado da cópia local (rebuild-worker.ps1 sincroniza do Drive):
+      # mudar Python = só reiniciar o container, sem rebuild da imagem de 16 GB.
+      - C:/ViceScale/build/media-worker:/app
       - worker_tmp:/tmp/vicescale
       # Pacote da semana é gerado pela API direto na pasta de downloads do PC.
       - C:/ViceScale/downloads:/downloads
       - C:/ViceScale/config:/config
+      # Somente leitura: o /accounts lista as contas conectadas a partir destes arquivos.
+      - C:/ViceScale/browser_sessions:/app/browser_sessions:ro
     command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 
   media-worker-celery:
@@ -94,12 +99,15 @@ services:
       - redis
       - ollama
     volumes:
+      - C:/ViceScale/build/media-worker:/app
       - worker_tmp:/tmp/vicescale
       # Sessões das redes sociais (login_social.py) — pasta LOCAL, fora do Drive.
       - C:/ViceScale/browser_sessions:/app/browser_sessions
       # Pack de vídeos (B-Roll local) e downloads do ViceScrap: ficam no seu PC.
       - C:/ViceScale/broll_pack:/broll_pack
       - C:/ViceScale/downloads:/downloads
+      # Master em qualidade cheia de cada corte: o publicador (Windows) envia este ao YouTube.
+      - C:/ViceScale/renders:/renders
       # Regras do repost automático.
       - C:/ViceScale/config:/config
       # Whisper/XTTS baixados uma vez só (sem isso, todo recreate rebaixa ~3,5GB).
@@ -109,7 +117,9 @@ services:
     # processo carrega Whisper+XTTS na RAM e o Ollama já disputa memória.
     # max-memory-per-child: passou de 3 GB depois de um vídeo, o processo é
     # reciclado e devolve a memória (os modelos recarregam no próximo vídeo).
-    command: ["celery", "-A", "celery_app", "worker", "-B", "--schedule=/tmp/celerybeat-schedule", "--loglevel=info", "--concurrency=1", "--max-memory-per-child=3000000"]
+    # -Q control,gpu: as tasks agora são roteadas por fila (ver celery_app.py). No PC
+    # local (WORKER_ROLE=all, padrão) este único worker consome as duas filas.
+    command: ["celery", "-A", "celery_app", "worker", "-B", "-Q", "control,gpu", "--schedule=/tmp/celerybeat-schedule", "--loglevel=info", "--concurrency=1", "--max-memory-per-child=3000000"]
 
 volumes:
   redis_data:

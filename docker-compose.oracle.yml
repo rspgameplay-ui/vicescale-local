@@ -1,0 +1,112 @@
+# Stack de CONTROLE — Oracle Always Free (Ampere A1, arm64), ligada 24/7.
+#
+#   docker compose -f docker-compose.oracle.yml --env-file .env.oracle up -d --build
+#
+# Roda: Redis (broker), API do Media Worker e o Celery beat/publicação.
+# NÃO roda modelos de IA nem FFmpeg pesado: isso é do worker GPU (docker-compose.gpu.yml).
+#
+# O Supabase self-hosted (Postgres, Storage, Realtime, Edge Functions) e o frontend
+# Next.js sobem à parte nesta mesma VM; veja docs/DEPLOY-NUVEM.md.
+#
+# Segurança: o Redis NÃO fica aberto na internet. Ele escuta só no IP do Tailscale
+# (TAILSCALE_IP) e exige senha. Não libere a porta 6379 na Security List da Oracle.
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: vicescale_redis
+    restart: unless-stopped
+    ports:
+      - "${TAILSCALE_IP:?defina TAILSCALE_IP no .env.oracle}:6379:6379"
+    volumes:
+      - redis_data:/data
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?defina REDIS_PASSWORD}"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+
+  control-api:
+    build:
+      context: ./services/media-worker
+      dockerfile: Dockerfile.control
+    image: vicescale-control:latest
+    container_name: vicescale_control_api
+    restart: unless-stopped
+    env_file:
+      - .env.oracle
+    environment:
+      - WORKER_ROLE=control
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/1
+    # Linux não resolve host.docker.internal sozinho (o Supabase self-hosted fica no host).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      # Só local/Tailscale: o dashboard e as Edge Functions falam com a API pela rede interna.
+      - "127.0.0.1:8000:8000"
+      - "${TAILSCALE_IP}:8000:8000"
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  control-celery:
+    image: vicescale-control:latest
+    pull_policy: never
+    container_name: vicescale_control_celery
+    restart: unless-stopped
+    env_file:
+      - .env.oracle
+    environment:
+      - WORKER_ROLE=control
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/1
+      # 0 = modo manual (Pacote da semana). 1 = postar pelo navegador (Chromium headless).
+      - AUTO_PUBLISH=${AUTO_PUBLISH:-0}
+      # 1 = o beat também agenda o ViceRepost automático (acorda a GPU a cada 2h).
+      - REPOST_BEAT=${REPOST_BEAT:-0}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:
+        condition: service_healthy
+      control-api:
+        condition: service_started
+    volumes:
+      - control_tmp:/tmp/vicescale
+      - browser_sessions:/app/browser_sessions
+    # -B: beat de agendamento (dispatch_due_posts a cada 60 s). Só fila `control`.
+    command: ["celery", "-A", "celery_app", "worker", "-B", "-Q", "control", "--schedule=/tmp/celerybeat-schedule", "--loglevel=info", "--concurrency=2"]
+
+  # Liga a EC2 GPU quando a fila `gpu` tem jobs e desliga após IDLE_MINUTES ociosa.
+  # Credenciais AWS só com ec2:Start/Stop/Describe nessa instância (docs/aws-iam-policy.json).
+  autoscaler:
+    build:
+      context: ./services/autoscaler
+    image: vicescale-autoscaler:latest
+    container_name: vicescale_autoscaler
+    restart: unless-stopped
+    environment:
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - EC2_INSTANCE_ID=${EC2_INSTANCE_ID:?defina EC2_INSTANCE_ID}
+      - AWS_REGION=${AWS_REGION:?defina AWS_REGION}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:?defina AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:?defina AWS_SECRET_ACCESS_KEY}
+      - IDLE_MINUTES=${IDLE_MINUTES:-10}
+      - MAX_UPTIME_HOURS=${MAX_UPTIME_HOURS:-8}
+      # 1 = só registra o que faria, sem ligar/desligar nada (use no primeiro teste).
+      - DRY_RUN=${AUTOSCALER_DRY_RUN:-0}
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  control_tmp:
+  browser_sessions:

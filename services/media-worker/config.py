@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     whisper_model_size: str = "medium"
     whisper_device: str = "auto"
     whisper_compute_type: str = "int8"
+    # Trechos transcritos em paralelo na GPU (batched). 8 cabe nos 4 GB da RTX 3050 com o "small".
+    whisper_batch_size: int = 8
 
     tts_engine: str = "xtts_v2"
     xtts_model_name: str = "tts_models/multilingual/multi-dataset/xtts_v2"
@@ -26,6 +28,10 @@ class Settings(BaseSettings):
 
     supabase_url: str = "http://127.0.0.1:54321"
     supabase_service_role_key: str = ""
+
+    # Nuvem: o disco do worker GPU não chega ao PC. Com 1, o master em qualidade
+    # cheia sobe para o bucket `masters` (o publicador baixa de lá e apaga).
+    masters_to_storage: bool = False
 
 
 settings = Settings()

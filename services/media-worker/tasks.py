@@ -14,6 +14,9 @@ from config import settings
 from modules import (
     downloader,
     audio_master,
+    broll_library,
+    long_horizontal,
+    dynamic_editor,
     face_tracker,
     hardsubs,
     retention,
@@ -25,6 +28,9 @@ from modules import (
     voice_cloner,
 )
 import supabase_client
+# O container roda em UTC: o pacote mostra os horários de Brasília (YouTube Studio do usuário).
+from zoneinfo import ZoneInfo as _ZoneInfo
+_BRT = _ZoneInfo("America/Sao_Paulo")
 from webhook_client import report_progress
 
 RENDERED_CLIPS_BUCKET = "rendered_clips"
@@ -77,6 +83,38 @@ def _fit_upload_size(path: str) -> str:
     return out
 
 
+MASTERS_DIR = "/renders"   # C:\ViceScale\renders no PC (docker-compose)
+MASTER_RETENTION_DAYS = 7
+
+
+def _save_master(clip_id: str, path: str) -> None:
+    """Guarda o master em qualidade cheia no PC: o publicador (Windows) envia ESTE
+    arquivo ao YouTube; o Supabase fica só com a prévia comprimida. Apaga masters
+    com mais de MASTER_RETENTION_DAYS dias (o publicador apaga ao publicar).
+
+    Na nuvem (MASTERS_TO_STORAGE=1) o disco do worker GPU não chega ao PC: o master
+    sobe para o bucket `masters` e o publicador baixa de lá (e o apaga ao publicar)."""
+    if settings.masters_to_storage:
+        try:
+            supabase_client.upload_file_streaming(
+                supabase_client.MASTERS_BUCKET, f"{clip_id}.mp4", path, "video/mp4")
+        except Exception as exc:  # noqa: BLE001 - sem master o publicador usa a prévia comprimida
+            print(f"[master] não subiu {clip_id} para o Storage: {exc}")
+    if not os.path.isdir(MASTERS_DIR):
+        return
+    import shutil
+    import time as _time
+    try:
+        shutil.copyfile(path, os.path.join(MASTERS_DIR, f"{clip_id}.mp4"))
+        limit = _time.time() - MASTER_RETENTION_DAYS * 86400
+        for f in os.listdir(MASTERS_DIR):
+            p = os.path.join(MASTERS_DIR, f)
+            if f.endswith(".mp4") and os.path.getmtime(p) < limit:
+                os.remove(p)
+    except OSError as exc:
+        print(f"[master] não salvou {clip_id}: {exc}")
+
+
 _UPLOADS = None
 _PENDING_UPLOADS: list = []
 
@@ -98,6 +136,7 @@ def _finalize_and_upload(clip_id: str, render_output_path: str, thumbnail_path: 
     """Com background=True, o upload (limitado pela internet) roda numa thread
     enquanto o worker já monta o próximo corte (limitado pelo processador)."""
     global _UPLOADS
+    _save_master(clip_id, render_output_path)
     render_output_path = _fit_upload_size(render_output_path)
     if not background:
         _do_upload(clip_id, render_output_path, thumbnail_path)
@@ -168,7 +207,33 @@ def _rebase_words(words_json: list[dict], start_time: float, end_time: float) ->
     ]
 
 
-def _render_segment(
+def _render_segment(clip_id: str, *args, **kwargs) -> tuple[str, dict]:
+    """Renderiza o trecho (núcleo abaixo) e aplica o pós-processo da edição
+    dinâmica: cold open (pico de energia nos 1-3s iniciais com texto grande)
+    e loop no fim (crossfade para o primeiro quadro)."""
+    body_path, info = _render_segment_core(clip_id, *args, **kwargs)
+    plan = info.pop("_plan", None)
+    hook_ass = info.pop("_hook_ass", None)
+    if plan is None or not (plan.teaser or plan.cfg["loop"]):
+        return body_path, info
+    final = body_path.replace(".mp4", "_dyn.mp4")
+    teaser_len = (plan.teaser[1] - plan.teaser[0]) if plan.teaser else 0.0
+    total = dynamic_editor.finalize(
+        body_path, plan, hook_ass, final, video_composer.codec_args(plan.out_len + teaser_len),
+    )
+    os.replace(final, body_path)
+    if teaser_len:
+        shift = int(teaser_len * 1000)
+        info["words_out"] = [{**w, "start_ms": w["start_ms"] + shift, "end_ms": w["end_ms"] + shift} for w in info["words_out"]]
+        info["timeline"] = [{"t": 0.0, "view": "Cold Open: Pico"}] + [
+            {"t": round(x["t"] + teaser_len, 1), "view": x["view"]} for x in info["timeline"]
+        ]
+        info["interrupts"] += 1
+    info["duration_out"] = total
+    return body_path, info
+
+
+def _render_segment_core(
     clip_id: str,
     download_result: downloader.DownloadResult,
     words_json: list[dict],
@@ -183,6 +248,7 @@ def _render_segment(
     pct: tuple[int, int] = (65, 75),
     long_form: bool = False,
     keep_pauses: bool = False,
+    teaser_abs: tuple[float, float] | None = None,
 ) -> tuple[str, dict]:
     """Renderiza um trecho contínuo e devolve (caminho do MP4, dados de retenção).
 
@@ -201,6 +267,8 @@ def _render_segment(
     src = download_result.video_path
     clip_len = end_time - start_time
 
+    dyn_cfg = dynamic_editor.resolve_intensity(template.get("intensity"), template.get("dynamic"))
+
     scene = None
     if layout_mode != "split_screen":
         report_progress(clip_id, status="tracking_faces", progress_pct=pct[0])
@@ -208,16 +276,49 @@ def _render_segment(
         scene = _RENDER_CACHE.get(key) or face_tracker.analyze_scene(src, start_time, end_time)
         _RENDER_CACHE[key] = scene
 
-    # Corta pausas mortas, mas preserva a ação do jogo quando ninguém fala.
-    keep = retention.keep_intervals(words_json, start_time, end_time, activity=scene.activity if scene else None)
+    # Corta pausas mortas, mas preserva a ação do jogo quando ninguém fala e as
+    # pausas com som relevante (risada/reação acima do piso de ruído + 10 dB).
+    audible = retention.audible_gaps(download_result.audio_path, start_time, end_time) \
+        if download_result.audio_path and os.path.exists(download_result.audio_path) else []
+    keep = retention.keep_intervals(
+        words_json, start_time, end_time, activity=scene.activity if scene else None,
+        max_pause=dyn_cfg["max_pause"], pad=dyn_cfg["pad"], audible=audible,
+    )
     if keep_pauses:
         # Vídeo com pouca fala (trailer, gameplay): as "pausas" são a própria ação.
         keep = [(0.0, round(clip_len, 3))]
-    if not long_form and retention.kept_duration(keep) > SHORT_MAX_OUT:
-        # Pausas com ação na tela estouraram os 90s: mantém só a fala.
-        keep = retention.keep_intervals(words_json, start_time, end_time)
-        if retention.kept_duration(keep) > SHORT_MAX_OUT:
-            keep = _cap_intervals(keep, SHORT_MAX_OUT)
+    if not long_form and retention.kept_duration(keep) > SHORT_BODY_MAX:
+        # Pausas com ação na tela estouraram o limite: mantém só a fala.
+        keep = retention.keep_intervals(words_json, start_time, end_time, max_pause=dyn_cfg["max_pause"], pad=dyn_cfg["pad"])
+    # Fora: tela preta, tela congelada e frases de vinheta/abertura/patrocínio.
+    junk = retention.junk_intervals(src, start_time, end_time, words_json)
+    if junk:
+        cleaned = retention.subtract_intervals(keep, junk)
+        if retention.kept_duration(cleaned) >= min(retention.kept_duration(keep) * 0.5, 20):
+            keep = cleaned
+    # Retakes e falsos começos: fica só o último take (skill motion-video-builder 1.2).
+    if not keep_pauses:
+        retakes = retention.retake_intervals(words_json, start_time, end_time)
+        if retakes:
+            cleaned = retention.subtract_intervals(keep, [(a, b, "retake") for a, b in retakes])
+            if retention.kept_duration(cleaned) >= retention.kept_duration(keep) * 0.7:
+                keep = cleaned
+                print(f"[retakes] {len(retakes)} falso(s) começo(s) removido(s): "
+                      f"{sum(b - a for a, b in retakes):.1f}s")
+    if not long_form:
+        keep = retention.cap_at_sentence(keep, _rebase_words(words_json, start_time, end_time), SHORT_BODY_MAX)
+
+    # Enquadramento aberto: rosto grande no quadro limita o zoom (cabeça +
+    # ombros + respiro em cima) e o zoom fica ancorado na altura do rosto.
+    if scene is not None and scene.face_boxes:
+        fh = sorted(b[3] for b in scene.face_boxes)[len(scene.face_boxes) // 2]
+        fyc = sorted(b[1] + b[3] / 2 for b in scene.face_boxes)[len(scene.face_boxes) // 2]
+        cap = max(1.0, min(1.15, 0.36 / max(fh, 0.05)))
+        dyn_cfg["zoom_cap"] = cap
+        dyn_cfg["zoom_anchor_y"] = max(0.25, min(0.6, fyc))
+        dyn_cfg["hook_zoom"] = min(dyn_cfg["hook_zoom"], cap - 1)
+        if fh > 0.22:
+            dyn_cfg["shake_px"] = 0
     words = retention.remap_words(_rebase_words(words_json, start_time, end_time), keep)
     # Legenda: "auto" não legenda se o vídeo já tiver legenda embutida; "off" nunca; "on" sempre.
     captions_mode = template.get("captions", "auto")
@@ -237,10 +338,21 @@ def _render_segment(
     # Áudio de estúdio: separação voz x jogo, EQ/de-esser/compressão, ducking,
     # micro-fades nas junções e -14 LUFS.
     report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[0])
-    akey = ("audio", src, round(start_time, 2), round(end_time, 2))
+    # Copyright: o Demucs roda UMA vez por trecho (stems em cache no job dir,
+    # compartilhados por todas as intensidades/re-renders); a mesma separação
+    # mede o risco de Content ID e, se arriscado, tira a trilha original.
+    strip_music = template.get("strip_music")
+    akey = ("audio", src, round(start_time, 2), round(end_time, 2), tuple(keep), strip_music)
     audio = _RENDER_CACHE.get(akey)
     if audio is None or not os.path.exists(audio.path):
-        audio = audio_master.master_clip_audio(src, start_time, end_time, keep, os.path.join(out_dir, f"{name}_audio"))
+        stems_cache = os.path.join(
+            download_result.job_dir, "stems",
+            f"{os.path.splitext(os.path.basename(src))[0]}_{start_time:.2f}_{end_time:.2f}.npz",
+        )
+        audio = audio_master.master_clip_audio(
+            src, start_time, end_time, keep, os.path.join(out_dir, f"{name}_audio"),
+            stems_cache=stems_cache, strip_music=strip_music, music_bed=_copyright_bed(),
+        )
         _RENDER_CACHE[akey] = audio
 
     polish = video_composer.Polish(
@@ -250,6 +362,43 @@ def _render_segment(
         audio_path=audio.path,
     )
     out_len = polish.out_duration(clip_len)
+    peaks_out = [retention.map_time(t, keep) for t, db in audio.voice_rms if db >= _voice_peak_db(audio.voice_rms)]
+
+    # ---- Edição dinâmica (clean/dynamic/insane): jump cuts de enquadramento,
+    # ênfase (zoom-punch/shake/flash/palavra gigante/emoji/SFX), Ken Burns,
+    # speed ramp, batidas, color grade, cold open e loop.
+    report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[0])
+    position_eff = template.get("position") if template.get("position_explicit") else (
+        "center" if layout_mode == "split_screen" else template.get("position", "bottom_third")
+    )
+    emoji_y = {"top": 560, "center": 620}.get(position_eff, 1180)
+    teaser_hint = None
+    if teaser_abs:
+        # frase de entrega escolhida pelo validate_arc -> linha do tempo editada
+        ta = retention.map_time(teaser_abs[0] - start_time, keep)
+        tb = retention.map_time(teaser_abs[1] - start_time, keep)
+        if tb - ta >= 0.8:
+            teaser_hint = (ta, tb)
+    display_title = hook_text or ""   # Dark Tech: título condensado no topo (antes do cold open limpar o hook)
+    plan, words, dyn_audio = dynamic_editor.build_plan(
+        words, peaks_out, out_len, dyn_cfg, audio.path, os.path.join(out_dir, f"{name}_dyn"),
+        seed=abs(hash((clip_id, name))) % 10_000, long_form=long_form, emoji_y=emoji_y,
+        teaser_hint=teaser_hint,
+    )
+    caption_words = dynamic_editor.ramp_words(caption_words, plan.ramps)
+    emphasis = _caption_emphasis(caption_words, plan.events)
+    polish.dynamic = plan
+    polish.audio_path = dyn_audio
+    polish.intermediate = bool(plan.teaser or plan.cfg["loop"])
+    out_len = plan.out_len
+    hook_ass = None
+    if plan.teaser and hook_text and not template.get("dark_tech"):   # Dark Tech: o título já fica fixo no topo
+        # O gancho vira texto GRANDE no cold open; o banner normal sai do corte.
+        hook_ass = subtitle_engine.generate_hook_ass(
+            hook_text, os.path.join(out_dir, f"{name}_hook.ass"), template, plan.teaser[1] - plan.teaser[0],
+        )
+        hook_text = ""
+    ass_kw = {"emphasis": emphasis, "hook_big": dyn_cfg["hook_big"], "tilt": dyn_cfg["name"] == "insane"}
     ducking_out = [
         {"start": round(retention.map_time(x, keep), 1), "end": round(retention.map_time(y, keep), 1)}
         for x, y in audio.ducking
@@ -263,12 +412,43 @@ def _render_segment(
         "timeline": [{"t": 0.0, "view": "Rosto"}],
         "ducking": ducking_out,
         "voice_separated": audio.separated,
+        "copyright": {"risk_pct": audio.music_risk_pct, "reason": audio.music_risk_reason,
+                      "risky": audio.music_risky, "music_removed": audio.music_removed},
+        "master_audio": audio.path,
+        "dynamic_edit": plan.summary(),
+        "_plan": plan,
+        "_hook_ass": hook_ass,
     }
+
+    if (template.get("dark_tech") and scene is not None and scene.face_boxes
+            and scene.kind in ("talking_head", "screen_with_webcam") and layout_mode != "split_screen"):
+        dt_res = _render_dark_tech(
+            clip_id, src, start_time, end_time, keep, scene, plan, caption_words, template, hook_text,
+            credit_on_screen, ass_kw, ass_path, output_path, progress_color, polish, pct, info,
+            seed=abs(hash((clip_id, name))) % 10_000, out_dir=out_dir, name=name, title=display_title, words=words,
+        )
+        if dt_res:
+            return dt_res
+
+    # Locutor + B-roll só faz sentido com alguém falando na câmera. Vídeo que já é
+    # trailer/gameplay narrado (rosto só de personagem, de vez em quando) virava
+    # "trailer em cima de trailer" com as tarjas pretas do letterbox.
+    # Tela + webcam pequena (tweet, site) também fica de fora: a metade de cima
+    # cortava o texto da tela; esse caso tem layout próprio (tela + webcam).
+    if (template.get("podcast_split") and scene is not None and scene.face_boxes
+            and scene.kind == "talking_head" and layout_mode != "split_screen"):
+        pod = _render_podcast_split(
+            clip_id, download_result, src, start_time, end_time, keep, scene, plan, caption_words, words,
+            template, hook_text, credit_on_screen, ass_kw, ass_path, output_path, progress_color, polish, pct, info,
+            seed=abs(hash((clip_id, name))) % 10_000, out_dir=out_dir, name=name,
+        )
+        if pod:
+            return pod
 
     if layout_mode == "split_screen":
         # Padrão no split: legenda na divisória entre os vídeos, salvo escolha explícita.
         split_position = None if template.get("position_explicit") else "center"
-        subtitle_engine.generate_ass_subtitles(caption_words, ass_path, template, hook_text, position=split_position, credit_text=credit_on_screen)
+        subtitle_engine.generate_ass_subtitles(caption_words, ass_path, template, hook_text, position=split_position, credit_text=credit_on_screen, **ass_kw)
         broll_path = broll_picker.pick()
         report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[1])
         video_composer.render_split_screen(
@@ -281,22 +461,24 @@ def _render_segment(
     # ---- Hard-Cut Pacing: a voz conduz (voice-over) e a imagem alterna por
     # ritmo/ênfase, não por "está falando". Planejado na linha do tempo final
     # (sem silêncios) e convertido de volta para o tempo do corte original.
-    peaks_out = [retention.map_time(t, keep) for t, db in audio.voice_rms if db >= _voice_peak_db(audio.voice_rms)]
     has_cam = scene.kind == "screen_with_webcam" and bool(scene.webcam and scene.activity_track and scene.full_track)
-    plan = retention.pace_scene(
-        out_len, words, peaks_out, long_form,
+    pace_words = retention.remap_words(_rebase_words(words_json, start_time, end_time), keep)
+    pace = retention.pace_scene(
+        polish.out_duration_raw(clip_len), pace_words, peaks_out, long_form,
         has_face=has_cam or scene.kind == "talking_head",
         has_screen=has_cam or scene.kind == "screen_only",
     )
-    src_states = [(retention.unmap_time(a, keep), retention.unmap_time(b, keep), st) for a, b, st in plan]
+    src_states = [(retention.unmap_time(a, keep), retention.unmap_time(b, keep), st) for a, b, st in pace]
     polish.punch_amount = 0.0   # o próprio ritmo (zoom/close/cortes) já quebra o padrão a cada 2-4s
-    info["timeline"] = [{"t": round(a, 1), "view": retention.PACE_LABELS.get(st, st)} for a, _, st in plan]
-    info["edit_log"] = retention.edit_log(plan)
-    info["interrupts"] = max(len(plan) - 1, 0)
+    info["timeline"] = [
+        {"t": round(dynamic_editor.ramp_time(a, plan.ramps), 1), "view": retention.PACE_LABELS.get(st, st)} for a, _, st in pace
+    ]
+    info["edit_log"] = retention.edit_log(pace)
+    info["interrupts"] = max(len(pace) - 1, 0) + len(plan.cuts) + len(plan.events)
 
     if has_cam:
         position = None if template.get("position_explicit") else "bottom_third"
-        subtitle_engine.generate_ass_subtitles(caption_words, ass_path, template, hook_text, position=position, credit_text=credit_on_screen)
+        subtitle_engine.generate_ass_subtitles(caption_words, ass_path, template, hook_text, position=position, credit_text=credit_on_screen, **ass_kw)
         report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[1])
         cam = scene.webcam
         video_composer.render_screen_with_webcam(
@@ -314,15 +496,177 @@ def _render_segment(
         track = scene.full_track
     if track is None:
         track = face_tracker.compute_dynamic_crop(src, start_time, end_time)
+    # Rosto enorme no original (câmera colada): abre o quadro (cabeça +
+    # ombros + respiro) e encaixa sobre fundo desfocado, em vez de esticar.
+    fit_aspect = None
+    if scene.kind == "talking_head" and scene.face_boxes:
+        fh = sorted(b[3] for b in scene.face_boxes)[len(scene.face_boxes) // 2]
+        if fh > 0.30:
+            wide = face_tracker.widen_track(track, min(fh / 0.22, 1.9))
+            if wide is not track:
+                track = wide
+                fit_aspect = track.crop_width / track.crop_height
+                dyn_cfg["zoom_cap"] = min(dyn_cfg.get("zoom_cap", 1.1), 1.06)
+                info["framing"] = f"aberto (rosto {fh:.0%} da altura -> quadro {fit_aspect:.2f})"
     kind_map = {"talk_close": "close", "screen_zoom": "detail"}
-    zoom_windows = [(a, b, kind_map[st]) for a, b, st in src_states if st in kind_map]
-    subtitle_engine.generate_ass_subtitles(caption_words, ass_path, template, hook_text, credit_text=credit_on_screen)
+    zoom_windows = [(a, b, kind_map[st]) for a, b, st in src_states if st in kind_map
+                    and not (st == "talk_close" and dyn_cfg.get("zoom_cap", 2.0) < 1.12)]
+    # Legenda inteligente: vai para a faixa que tampa menos rosto/ação
+    # (MediaPipe + movimento por linha), dentro da safe zone do Shorts.
+    smart_pos = None
+    if not template.get("position_explicit"):
+        smart_pos, costs = face_tracker.caption_position(scene)
+        if fit_aspect:
+            smart_pos = "bottom_third"   # rosto ocupa o quadro do meio; legenda embaixo
+        info["caption_position"] = {"position": smart_pos, "costs": costs}
+    subtitle_engine.generate_ass_subtitles(
+        caption_words, ass_path, template, hook_text, position=smart_pos, credit_text=credit_on_screen, **ass_kw,
+    )
     report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[1])
     video_composer.render_smart_face_crop(
         src, start_time, end_time, face_tracker.build_ffmpeg_crop_expression(track), ass_path, output_path,
-        progress_color=progress_color, polish=polish, zoom_windows=zoom_windows, zoom_y=scene.activity_y,
+        progress_color=progress_color, polish=polish,
+        zoom_windows=[] if fit_aspect else zoom_windows, zoom_y=scene.activity_y, fit_aspect=fit_aspect,
     )
     return output_path, info
+
+
+def _render_podcast_split(
+    clip_id, download_result, src, start_time, end_time, keep, scene, plan, caption_words, words,
+    template, hook_text, credit_on_screen, ass_kw, ass_path, output_path, progress_color, polish, pct, info,
+    seed: int, out_dir: str, name: str,
+):
+    """Estilo das referências: locutor + B-roll contextual dos trailers,
+    alternando locutor / split / B-roll a cada ~1,7s (linha do tempo final),
+    num único passe de FFmpeg. Sem biblioteca de B-roll: devolve None e o
+    corte segue no layout normal."""
+    picker = broll_library.Picker(seed)
+    if not picker.shots:
+        return None
+    clip_len = end_time - start_time
+    states_out = broll_library.plan_states(words, plan.out_len, seed)
+    # linha do tempo final -> tempo do corte original (o select vem depois)
+    states_src = []
+    for a, b, st, text in states_out:
+        sa = retention.unmap_time(a, keep)
+        sb = retention.unmap_time(b, keep) if b < plan.out_len - 0.01 else clip_len
+        if sb - sa > 0.05:
+            states_src.append((sa, sb, st, text))
+    if not states_src:
+        return None
+    # faixa de B-roll na mesma linha do tempo do corte original
+    pieces: list[tuple[float, object]] = []
+    cursor = 0.0
+    for sa, sb, st, text in states_src:
+        # Faixa SEMPRE preenchida (também nos planos de locutor e nos silêncios que
+        # saem): se a troca de plano e a faixa desalinharem por um instante, aparece
+        # outra cena do trailer, nunca uma janela preta.
+        if sa > cursor + 0.01:
+            pieces.append((sa - cursor, picker.pick("", sa - cursor)))
+        pieces.append((sb - sa, picker.pick(text, sb - sa)))
+        cursor = sb
+    if cursor < clip_len - 0.01:
+        pieces.append((clip_len - cursor, picker.pick("", clip_len - cursor)))
+    track = broll_library.build_track(
+        pieces, os.path.join(out_dir, f"{name}_broll.mp4"), video_composer.intermediate_codec_args(),
+    )
+    face = scene.face_track or face_tracker.compute_dynamic_crop(src, start_time, end_time)
+    half = face_tracker.widen_track(face, (video_composer.TARGET_WIDTH / (video_composer.TARGET_HEIGHT / 2)) / (9 / 16))
+    subtitle_engine.generate_ass_subtitles(
+        caption_words, ass_path, template, hook_text, position="center", credit_text=credit_on_screen, **ass_kw,
+    )
+    report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[1])
+    video_composer.render_podcast_split(
+        src, start_time, end_time, face_tracker.build_ffmpeg_crop_expression(face),
+        face_tracker.build_ffmpeg_crop_expression(half), track,
+        [(a, b, st) for a, b, st, _ in states_src], ass_path, output_path,
+        progress_color=progress_color, polish=polish, watermark=os.getenv("CHANNEL_WATERMARK") or None,
+        punch_windows=[w for k, w in enumerate((a, b) for a, b, st, _ in states_src if st == "face") if k % 2 == 1],
+    )
+    labels = {"face": "Locutor", "split": "Locutor + B-roll", "broll": "B-roll"}
+    info["timeline"] = [{"t": round(a, 1), "view": labels[st]} for a, _, st, _ in states_out]
+    info["interrupts"] = len(states_out) - 1
+    info["broll_shots"] = sorted({p[1].id for p in pieces if p[1] is not None})
+    return output_path, info
+
+
+def _render_dark_tech(
+    clip_id, src, start_time, end_time, keep, scene, plan, caption_words, template, hook_text,
+    credit_on_screen, ass_kw, ass_path, output_path, progress_color, polish, pct, info,
+    seed: int, out_dir: str, name: str, title: str, words: list[dict] | None = None,
+):
+    """Skill motion-video-builder (Dark Tech / Builder): locutor numa janela de
+    cantos arredondados sobre fundo grafite com grade, blocos modulares e
+    badges; B-roll dos trailers alterna na janela e no PIP no ritmo do
+    podcast_split (~1,5-2 s); punch-in 100%/114% alternado no locutor.
+    Camadas gráficas: Playwright (uma captura por corte). Vídeo: FFmpeg, 1 passe."""
+    from modules import dark_tech
+
+    picker = broll_library.Picker(seed)
+    if not picker.shots:
+        return None
+    clip_len = end_time - start_time
+    states_out = broll_library.plan_states(words or caption_words, plan.out_len, seed)
+    states_src = []
+    for a, b, st, text in states_out:
+        sa = retention.unmap_time(a, keep)
+        sb = retention.unmap_time(b, keep) if b < plan.out_len - 0.01 else clip_len
+        if sb - sa > 0.05:
+            states_src.append((sa, sb, st, text))
+    if not states_src:
+        return None
+    pieces: list[tuple[float, object]] = []
+    cursor = 0.0
+    for sa, sb, st, text in states_src:
+        # Faixa SEMPRE preenchida (também nos planos de locutor e nos silêncios que
+        # saem): se a troca de plano e a faixa desalinharem por um instante, aparece
+        # outra cena do trailer, nunca uma janela preta.
+        if sa > cursor + 0.01:
+            pieces.append((sa - cursor, picker.pick("", sa - cursor)))
+        pieces.append((sb - sa, picker.pick(text, sb - sa)))
+        cursor = sb
+    if cursor < clip_len - 0.01:
+        pieces.append((clip_len - cursor, picker.pick("", clip_len - cursor)))
+    track = broll_library.build_track(
+        pieces, os.path.join(out_dir, f"{name}_broll.mp4"), video_composer.intermediate_codec_args(),
+    )
+    face = scene.face_track or face_tracker.compute_dynamic_crop(src, start_time, end_time)
+    square = face_tracker.widen_track(face, 1.0 / (9 / 16))      # janela 960x960 (1:1)
+    # punch-in em um a cada dois planos de locutor (variedade sem efeito brega)
+    face_states = [(a, b) for a, b, st, _ in states_src if st in ("face", "split")]
+    punch = [w for k, w in enumerate(face_states) if k % 2 == 1]
+    label = (title or "").strip() or "GTA 6"
+    layers = dark_tech.build_layers(label[:60], "GTA 6", dark_tech.category_for(label), os.path.join(out_dir, f"{name}_dt"))
+    subtitle_engine.generate_ass_subtitles(
+        caption_words, ass_path, template, hook_text, position="below_window", credit_text=credit_on_screen, **ass_kw,
+    )
+    report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[1])
+    video_composer.render_dark_tech(
+        src, start_time, end_time, face_tracker.build_ffmpeg_crop_expression(square), track,
+        [(a, b, st) for a, b, st, _ in states_src], punch, layers, ass_path, output_path,
+        progress_color=template.get("progress_color"), polish=polish,
+    )
+    labels = {"face": "Locutor (janela)", "split": "Locutor + PIP B-roll", "broll": "B-roll + PIP locutor"}
+    info["timeline"] = [{"t": round(a, 1), "view": labels[st]} for a, _, st, _ in states_out]
+    info["interrupts"] = len(states_out) - 1 + len(punch)
+    info["broll_shots"] = sorted({p[1].id for p in pieces if p[1] is not None})
+    info["style"] = "dark_tech"
+    return output_path, info
+
+
+def _caption_emphasis(caption_words: list[dict], events: list[dict]) -> dict[int, int]:
+    """Cada ênfase do plano marca a palavra da legenda mais próxima no tempo
+    (funciona também com legenda traduzida, que tem outros índices)."""
+    out: dict[int, int] = {}
+    for e in events:
+        best, dist = None, 0.45
+        for i, w in enumerate(caption_words):
+            d = abs(w["start_ms"] / 1000 - e["t"])
+            if d < dist and i not in out:
+                best, dist = i, d
+        if best is not None:
+            out[best] = e["strength"]
+    return out
 
 
 def _voice_peak_db(voice_rms: list[tuple[float, float]]) -> float:
@@ -347,6 +691,7 @@ def _render_auto_clip(
     viral_score: int | None = None,
     keep_pauses: bool = False,
     background_upload: bool = False,
+    teaser_abs: tuple[float, float] | None = None,
 ) -> None:
     """Renderiza UM clip (usado pelo Multiplicador, pelo Modo Longo e pelo
     re-render do editor). Com `segments`, renderiza cada bloco e junta com
@@ -372,7 +717,16 @@ def _render_auto_clip(
     hook_clean = bool(first_words) and retention._clean(first_words[0]["word"]) not in retention._OPENERS
 
     infos: list[dict] = []
-    if segments and len(segments) > 1:
+    if segments:
+        # Vídeo longo: 16:9 horizontal, UM passe de FFmpeg (sem tracking/zoompan).
+        report_progress(clip_id, status="rendering_ffmpeg", progress_pct=60)
+        info = long_horizontal.render(
+            download_result.video_path, words_json, [(s["start_time"], s["end_time"]) for s in segments],
+            final_path, os.path.join(clip_dir, "long"), title=hook_text,
+        )
+        print(f"[long] {info['duration_out']:.0f}s em {info['timings']}")
+        infos.append(info)
+    elif segments and len(segments) > 1:
         parts = []
         span = 25 / len(segments)
         for i, seg in enumerate(segments):
@@ -391,13 +745,33 @@ def _render_auto_clip(
         rendered, info = _render_segment(
             clip_id, download_result, words_json, start_time, end_time, hook_text,
             layout_mode, template, broll_picker, clip_dir, "segment",
-            long_form=bool(segments), keep_pauses=keep_pauses,
+            long_form=bool(segments), keep_pauses=keep_pauses, teaser_abs=teaser_abs,
         )
         infos.append(info)
         os.replace(rendered, final_path)
 
     rmap = _build_retention_map(infos, hook_clean, viral_score)
-    report_progress(clip_id, progress_pct=86, retention_map=rmap)
+    cr = rmap["copyright"]
+    try:
+        # Confere o MP4 final: se ainda sobrar música, o corte fica BLOQUEADO.
+        # Áudio masterizado (voz + jogo) ANTES dos SFX sintetizados: boom/whoosh
+        # próprios não são música de terceiros e davam falso positivo de bateria.
+        # já saiu só com a voz: não gasta outro Demucs (o vídeo longo tem minutos de áudio)
+        checks = [audio_master.recheck_file(i["master_audio"]) for i in infos
+                  if i.get("master_audio") and not (i.get("copyright") or {}).get("music_removed")]
+        if not checks and all((i.get("copyright") or {}).get("music_removed") for i in infos):
+            checks = [(0.0, "só voz (trilha removida)", False)]
+        f_pct, f_reason, f_risky = max(checks, key=lambda c: c[0]) if checks else audio_master.recheck_file(final_path)
+        cr["final_check_pct"] = f_pct
+        if f_risky:
+            cr.update({"risky": True, "music_removed": False, "risk_pct": max(cr["risk_pct"], f_pct),
+                       "reason": f"áudio final ainda tem música: {f_reason}"})
+    except Exception as exc:  # noqa: BLE001
+        print(f"[copyright] recheck falhou: {exc}")
+    report_progress(
+        clip_id, progress_pct=86, retention_map=rmap, copyright_risk_pct=cr["risk_pct"],
+        copyright_reason=cr["reason"], copyright_risky=cr["risky"], music_removed=cr["music_removed"],
+    )
     if not segments and words_json and rmap["validation"]["duration_s"] < MIN_ACCEPTABLE_OUT:
         raise RuntimeError(
             f"Corte descartado: só {rmap['validation']['duration_s']}s de conteúdo depois de tirar os silêncios "
@@ -407,9 +781,12 @@ def _render_auto_clip(
     report_progress(clip_id, status="generating_thumb", progress_pct=90)
     thumbnail_path = os.path.join(clip_dir, "thumbnail.jpg")
     thumb_end = segments[0]["end_time"] if segments else end_time
-    thumbnail_and_publisher.generate_thumbnail_for_clip(
-        download_result.video_path, start_time, thumb_end, hook_text, thumbnail_path
-    )
+    if segments:
+        long_horizontal.thumbnail(download_result.video_path, (start_time + thumb_end) / 2, hook_text, thumbnail_path)
+    else:
+        thumbnail_and_publisher.generate_thumbnail_for_clip(
+            download_result.video_path, start_time, thumb_end, hook_text, thumbnail_path
+        )
     _finalize_and_upload(clip_id, final_path, thumbnail_path, background=background_upload)
 
 
@@ -463,7 +840,29 @@ def _build_retention_map(infos: list[dict], hook_clean: bool, viral_score: int |
         "duration_s": round(duration, 1),
         "audio_ducking": ducking,
         "voice_separated": all(i.get("voice_separated") for i in infos),
+        "copyright": _merge_copyright(infos),
     }
+
+
+def _merge_copyright(infos: list[dict]) -> dict:
+    """Pior bloco manda: o clip é arriscado se algum bloco tiver música não removida."""
+    crs = [i["copyright"] for i in infos if i.get("copyright")]
+    if not crs:
+        return {"risk_pct": 0.0, "reason": "", "risky": False, "music_removed": False}
+    worst = max(crs, key=lambda c: c["risk_pct"])
+    risky = any(c["risky"] for c in crs)
+    removed = risky and all(c["music_removed"] for c in crs if c["risky"])
+    return {"risk_pct": worst["risk_pct"], "reason": worst["reason"], "risky": risky, "music_removed": removed}
+
+
+def _copyright_bed() -> str | None:
+    """Trilha livre para o lugar da original (COPYRIGHT_MUSIC_BED=1): primeiro
+    arquivo de assets/music (CC0 / music_library baixada para lá)."""
+    if os.getenv("COPYRIGHT_MUSIC_BED", "0") in ("0", "false", "no", ""):
+        return None
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "music")
+    files = sorted(f for f in os.listdir(folder) if f.lower().endswith((".mp3", ".wav", ".ogg", ".m4a", ".flac"))) if os.path.isdir(folder) else []
+    return os.path.join(folder, files[0]) if files else None
 
 
 # ---------------------------------------------------------------------------
@@ -502,8 +901,9 @@ def _snap_window(words: list[dict], start: float, end: float, duration: float) -
     return max(0.0, start - 0.15), min(duration or end + 0.4, end + 0.4)
 
 
-SHORT_MIN_OUT = 35.0     # duração FINAL mínima (depois de cortar silêncios)
-SHORT_MAX_OUT = 90.0
+SHORT_MIN_OUT = 30.0     # duração FINAL mínima (depois de cortar silêncios)
+SHORT_MAX_OUT = 170.0    # teto do Short (< 3 min com margem); o arco decide a duração
+SHORT_BODY_MAX = 172.0   # rede de segurança: corpo + cold open sempre < 3 min
 MIN_ACCEPTABLE_OUT = 30.0
 
 
@@ -620,6 +1020,7 @@ def _select_windows(
     descarta cortes que se sobrepõem mais de 50% a um já escolhido."""
     limits = viral_brain.CLIP_MODES["short"]
     chosen: list[tuple[dict, float, float]] = []
+    rejected: list[tuple[dict, dict]] = []
     # Trechos que a IA marcou como desconexos ficam por último (só entram se faltar corte).
     ordered = sorted(candidates, key=lambda c: (c.get("self_contained") is not False, c.get("viral_score", 0)), reverse=True)
     for cand in ordered:
@@ -630,6 +1031,22 @@ def _select_windows(
         except (KeyError, TypeError, ValueError):
             continue
         start, end, out = _fit_narrative_window(words or [], start, end, duration)
+        if words:
+            # Validação estrita PROMESSA -> ENTREGA (LLM lê o texto literal; até 3
+            # tentativas estendendo início/fim). Sem entrega dentro do teto: descarta.
+            arc = viral_brain.validate_arc(words, start, end, limits["min"], limits["max"])
+            cand["arc_check"] = arc
+            if not arc["ok"]:
+                rejected.append((cand, arc))
+                continue
+            start, end = max(0.0, arc["start"] - 0.15), min(duration or arc["end"] + 0.4, arc["end"] + 0.4)
+            out = _final_len(words, start, end)
+            if arc.get("title"):
+                cand["title"] = arc["title"]            # título = o que o corte entrega
+                cand["hook_text"] = arc["title"]        # banner do gancho promete o que o corte entrega
+            if arc.get("hook"):
+                cand["teaser_abs"] = arc["hook"]        # cold open = a entrega do próprio corte
+            cand["viral_score"] = round((int(cand.get("viral_score") or 50) + arc["score"]) / 2)
         if out < MIN_ACCEPTABLE_OUT:
             continue                       # nem expandindo dá 30s de conteúdo: descarta
         if cand.get("self_contained") is False:
@@ -639,6 +1056,8 @@ def _select_windows(
         chosen.append((cand, start, end))
         if len(chosen) >= max_clips:
             break
+    for cand, arc in rejected:
+        print(f"[select] descartado {cand.get('start_time')}-{cand.get('end_time')}: {arc['reason']}")
     return chosen
 
 
@@ -661,7 +1080,12 @@ def process_auto_clipper(
 
     try:
         report_progress(clip_id, status="downloading", progress_pct=5)
-        download_result = downloader.download_source_video(source_url, job_id=source_id)
+        # Curto: baixa só o áudio agora; o vídeo vem depois, só dos trechos
+        # escolhidos pela IA (download_section). Longo precisa do vídeo inteiro.
+        if clip_mode == "long":
+            download_result = downloader.download_source_video(source_url, job_id=source_id)
+        else:
+            download_result = downloader.download_source_audio(source_url, job_id=source_id)
         _report_source_meta(clip_id, source_id, download_result)
 
         report_progress(clip_id, status="transcribing", progress_pct=20)
@@ -691,6 +1115,9 @@ def process_auto_clipper(
                     "Não encontrei fala neste vídeo (só música/som do jogo). O Auto-Clipper escolhe os "
                     "momentos pela fala: use um vídeo com narração ou um vídeo curto (até 2 min)."
                 )
+            if download_result.partial:   # corte do vídeo inteiro: baixa tudo
+                download_result = downloader.download_source_video(source_url, job_id=source_id)
+                duration = download_result.duration or duration
             name = (download_result.title or "Corte")[:50]
             candidates = [{
                 "start_time": 0.0, "end_time": duration, "viral_score": 50, "title": name,
@@ -699,12 +1126,18 @@ def process_auto_clipper(
             }]
             windows = [(candidates[0], 0.0, duration)]
         else:
-            candidates = viral_brain.find_viral_moments(words_json, transcription.full_text, max_clips=max_clips)
-            windows = _select_windows(candidates, download_result.duration, max_clips, words_json)
+            # Cortes = capítulos completos de assunto (setup -> entrega por construção);
+            # o caminho antigo (momentos soltos + validate_arc) só se não sair nenhum.
+            windows = viral_brain.select_topic_windows(words_json, download_result.duration, max_clips)
+            candidates = [c for c, _, _ in windows]
+            if not windows:
+                candidates = viral_brain.find_viral_moments(words_json, transcription.full_text, max_clips=max_clips)
+                windows = _select_windows(candidates, download_result.duration, max_clips, words_json)
             if not windows:
                 windows = _fallback_windows(candidates, download_result, words_json)
         if not windows:
             raise RuntimeError("A IA não retornou nenhum corte válido para este vídeo")
+        viral_brain.unload_models()   # libera VRAM/RAM do LLM antes do Demucs e do render
     except Exception as exc:  # noqa: BLE001 - falha antes da multiplicação derruba o job inteiro
         report_progress(clip_id, status="failed", error_log=str(exc))
         raise
@@ -733,10 +1166,17 @@ def process_auto_clipper(
     for cid, (cand, start, end) in zip(clip_ids, windows):
         hook = cand.get("hook_text") or cand.get("title") or ""
         try:
+            report_progress(cid, status="downloading", progress_pct=56)
+            sec, off = downloader.download_section(download_result, start, end)
+            sec_words = words_json if not off else [
+                {**w, "start_ms": w["start_ms"] - int(off * 1000), "end_ms": w["end_ms"] - int(off * 1000)}
+                for w in words_json
+            ]
             _render_auto_clip(
-                cid, download_result, words_json, start, end, hook, layout_mode, template, broll_picker,
+                cid, sec, sec_words, start - off, end - off, hook, layout_mode, template, broll_picker,
                 viral_score=cand.get("viral_score"), keep_pauses=bool(cand.get("keep_pauses")),
                 background_upload=True,
+                teaser_abs=(cand["teaser_abs"][0] - off, cand["teaser_abs"][1] - off) if cand.get("teaser_abs") else None,
             )
         except Exception as exc:  # noqa: BLE001 - isola a falha de um corte
             report_progress(cid, status="failed", error_log=str(exc))
@@ -1423,11 +1863,11 @@ def build_post_pack(start_iso: str, end_iso: str) -> dict:
     client = supabase_client.get_client()
     posts = (
         client.table("scheduled_posts")
-        .select("id, scheduled_for, caption, platform, viral_clips(title, output_storage_path)")
+        .select("id, scheduled_for, caption, platform, viral_clips(title, output_storage_path, retention_map)")
         .eq("status", "pending").gte("scheduled_for", start_iso).lte("scheduled_for", end_iso)
         .order("scheduled_for").execute().data
     ) or []
-    start_local = datetime.fromisoformat(start_iso.replace("Z", "+00:00")).astimezone()
+    start_local = datetime.fromisoformat(start_iso.replace("Z", "+00:00")).astimezone(_BRT)
     folder = os.path.join("/downloads", f"pacote_{start_local:%Y-%m-%d}")
     os.makedirs(folder, exist_ok=True)
     rows, md = [], [f"# Pacote de postagem — a partir de {start_local:%d/%m/%Y}", "",
@@ -1438,7 +1878,11 @@ def build_post_pack(start_iso: str, end_iso: str) -> dict:
         clip = post.get("viral_clips") or {}
         if not clip.get("output_storage_path"):
             continue
-        when = datetime.fromisoformat(post["scheduled_for"].replace("Z", "+00:00")).astimezone()
+        cr = (clip.get("retention_map") or {}).get("copyright") or {}
+        if cr.get("risky") and not cr.get("music_removed"):
+            print(f"[post_pack] pulado (risco de copyright, música não removida): {clip.get('title')!r}")
+            continue
+        when = datetime.fromisoformat(post["scheduled_for"].replace("Z", "+00:00")).astimezone(_BRT)
         title = (clip.get("title") or "Corte")[:100]
         safe = re.sub(r'[\\/:*?"<>|]+', "", title)[:60].strip() or "corte"
         base = f"{n:02d} - {when:%d-%m %Hh%M} - {safe}"

@@ -1,6 +1,8 @@
 # Segredos locais
 .env
 .env.local
+.env.oracle
+.env.gpu
 *.env
 
 # Node / Next.js

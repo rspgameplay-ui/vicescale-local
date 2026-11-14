@@ -13,11 +13,17 @@ import os
 import subprocess
 
 import cv2
-import mediapipe as mp
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
-mp_face_mesh = mp.solutions.face_mesh
+# MediaPipe só é necessário para gerar thumbnails (worker GPU). A stack de
+# controle (Oracle/arm64) importa este módulo só para publicar e não o instala.
+try:
+    import mediapipe as mp
+    mp_face_mesh = mp.solutions.face_mesh
+except ImportError:  # pragma: no cover - ambiente leve sem mediapipe
+    mp = None
+    mp_face_mesh = None
 
 # Índices de landmarks do MediaPipe Face Mesh para abertura da boca/olhos
 UPPER_LIP = 13
@@ -66,6 +72,8 @@ def extract_best_expression_frame(
     """Varre o corte e retorna (como array BGR do OpenCV) o frame com a maior
     intensidade de expressão facial detectada — melhor candidato a thumbnail.
     """
+    if mp_face_mesh is None:
+        raise ThumbnailError("mediapipe não está instalado neste ambiente (use o worker GPU).")
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise ThumbnailError(f"Não foi possível abrir o vídeo: {video_path}")

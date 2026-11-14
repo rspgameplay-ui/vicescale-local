@@ -6,7 +6,8 @@ pega os `scheduled_posts` pendentes cujo horário já chegou e dispara
 """
 import asyncio
 import os
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 
 from celery_app import celery_app
 from config import settings
@@ -14,6 +15,17 @@ from modules import thumbnail_and_publisher as publisher
 import supabase_client
 
 RENDERED_CLIPS_BUCKET = "rendered_clips"
+
+# Novas tentativas de um post que falhou (rede, UI do Studio, timeout do upload).
+# O contador fica no próprio error_log ("[tentativa N/3] ...") para não exigir migration.
+MAX_PUBLISH_ATTEMPTS = 3
+RETRY_BASE_MINUTES = 10  # 10 min, depois 20 min
+_ATTEMPT_RE = re.compile(r"^\[tentativa (\d+)/\d+\]")
+# Erros que nova tentativa não resolve: precisa de ação do usuário.
+_PERMANENT_ERRORS = ("Sem sessão salva", "Sessão expirou", "Plataforma desconhecida", "ainda não foi renderizado")
+
+# Depois de publicado, o MP4 já está na rede: apaga do Storage após N dias.
+PUBLISHED_RETENTION_DAYS = 7
 
 
 @celery_app.task(name="tasks.dispatch_due_posts")
@@ -27,7 +39,7 @@ def dispatch_due_posts() -> int:
     due = (
         client.table("scheduled_posts")
         # "*" em vez de colunas fixas: funciona com ou sem a coluna `account` (várias contas).
-        .select("*, viral_clips(output_storage_path, title)")
+        .select("*, viral_clips(output_storage_path, title, retention_map)")
         .eq("status", "pending")
         .lte("scheduled_for", now)
         .execute()
@@ -50,6 +62,14 @@ def dispatch_due_posts() -> int:
             continue
         if not clip.get("output_storage_path"):
             _update_scheduled_post(post["id"], status="failed", error="Clip ainda não foi renderizado")
+            continue
+        cr = (clip.get("retention_map") or {}).get("copyright") or {}
+        if cr.get("risky") and not cr.get("music_removed"):
+            # volta para pending: depois do re-render sem música sai no próximo ciclo
+            client.table("scheduled_posts").update({
+                "status": "pending", "error_log": f"Bloqueado: risco de copyright ({cr.get('reason', '')}). "
+                "Re-renderize sem música no Editor.",
+            }).eq("id", post["id"]).execute()
             continue
         process_scheduled_post.delay(
             post_id=post["id"],
@@ -94,8 +114,71 @@ def process_scheduled_post(
 
         _update_scheduled_post(post_id, status="published", published_url=result["published_url"])
     except Exception as exc:  # noqa: BLE001
-        _update_scheduled_post(post_id, status="failed", error=str(exc))
+        _handle_publish_failure(post_id, str(exc))
         raise
+    finally:
+        # O MP4 baixado do Storage só serve para este upload.
+        try:
+            os.remove(local_video_path)
+        except OSError:
+            pass
+
+
+def _handle_publish_failure(post_id: str, error: str) -> None:
+    """Reagenda o post com espera crescente; após MAX_PUBLISH_ATTEMPTS marca `failed`."""
+    client = supabase_client.get_client()
+    rows = client.table("scheduled_posts").select("error_log").eq("id", post_id).execute().data or [{}]
+    match = _ATTEMPT_RE.match(rows[0].get("error_log") or "")
+    attempt = (int(match.group(1)) if match else 0) + 1
+    permanent = any(k in error for k in _PERMANENT_ERRORS)
+    if permanent or attempt >= MAX_PUBLISH_ATTEMPTS:
+        _update_scheduled_post(post_id, status="failed", error=f"[tentativa {attempt}/{MAX_PUBLISH_ATTEMPTS}] {error}")
+        return
+    retry_at = datetime.now(timezone.utc) + timedelta(minutes=RETRY_BASE_MINUTES * 2 ** (attempt - 1))
+    client.table("scheduled_posts").update({
+        "status": "pending",
+        "scheduled_for": retry_at.isoformat(),
+        "error_log": f"[tentativa {attempt}/{MAX_PUBLISH_ATTEMPTS}] {error}"[:2000],
+    }).eq("id", post_id).execute()
+
+
+@celery_app.task(name="tasks.cleanup_published_clips")
+def cleanup_published_clips(retention_days: int = PUBLISHED_RETENTION_DAYS) -> dict:
+    """Apaga do bucket `rendered_clips` os MP4 de cortes já publicados há mais de
+    `retention_days` dias e sem nenhum outro post pendente. A thumbnail, os
+    metadados e a transcrição continuam no banco; `output_storage_path` vira NULL
+    (re-renderizar no Editor gera o arquivo de novo)."""
+    client = supabase_client.get_client()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+    published = (
+        client.table("scheduled_posts").select("clip_id")
+        .eq("status", "published").lte("scheduled_for", cutoff).execute().data
+    ) or []
+    clip_ids = sorted({p["clip_id"] for p in published if p.get("clip_id")})
+    removed, skipped = [], 0
+    for clip_id in clip_ids:
+        still_needed = (
+            client.table("scheduled_posts").select("id").eq("clip_id", clip_id)
+            .in_("status", ["pending", "publishing", "failed"]).limit(1).execute().data
+        )
+        clip = (client.table("viral_clips").select("output_storage_path").eq("id", clip_id).execute().data or [{}])[0]
+        path = clip.get("output_storage_path")
+        if still_needed or not path:
+            skipped += 1
+            continue
+        client.storage.from_(RENDERED_CLIPS_BUCKET).remove([path])
+        client.table("viral_clips").update({"output_storage_path": None}).eq("id", clip_id).execute()
+        removed.append(clip_id)
+    # Nuvem: uploads de vídeo do PC (7 dias, como no disco local) e masters que o
+    # publicador não chegou a consumir (cortes nunca agendados/publicados).
+    purged = {}
+    for bucket, prefix in ((supabase_client.RAW_SOURCES_BUCKET, supabase_client.UPLOADS_PREFIX),
+                           (supabase_client.MASTERS_BUCKET, "")):
+        try:
+            purged[bucket] = supabase_client.purge_older_than(bucket, prefix, retention_days)
+        except Exception as exc:  # noqa: BLE001 - bucket ainda não criado etc.: não derruba a limpeza
+            print(f"[cleanup] não limpei {bucket}: {exc}")
+    return {"removed": len(removed), "skipped": skipped, "purged": purged}
 
 
 def _update_scheduled_post(

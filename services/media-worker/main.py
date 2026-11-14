@@ -13,10 +13,16 @@ import uuid
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from celery_app import celery_app
+from celery_app import WORKER_ROLE, celery_app
 from config import settings
-import tasks  # noqa: F401 - garante registro das tasks no Celery
 import publisher_tasks  # noqa: F401 - garante registro da task de publicação
+
+# Na stack de controle (Oracle/arm64) o tasks.py não é importado: ele puxa
+# torch/Whisper/TTS. Os jobs pesados vão por send_task (nome) para a fila `gpu`.
+if WORKER_ROLE != "control":
+    import tasks  # noqa: F401 - garante registro das tasks no Celery
+else:
+    tasks = None  # type: ignore[assignment]
 
 app = FastAPI(title="ViceScale Media Worker", version="0.1.0")
 
@@ -154,6 +160,21 @@ async def upload_video(request: Request, filename: str = "video.mp4", x_worker_s
     if size == 0:
         os.remove(path)
         raise HTTPException(status_code=400, detail="Arquivo vazio")
+    if WORKER_ROLE == "control":
+        # Quem processa é o worker GPU, em outra máquina: o arquivo vai para o Storage
+        # (raw_sources/uploads/) e o disco desta VM fica livre.
+        import supabase_client
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            await run_in_threadpool(
+                supabase_client.upload_file_streaming, supabase_client.RAW_SOURCES_BUCKET,
+                f"{supabase_client.UPLOADS_PREFIX}/{file_id}", path, "application/octet-stream")
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Falha ao guardar o upload no Storage: {exc}") from exc
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
     return {"source_url": f"{UPLOAD_SCHEME}{file_id}", "size": size, "filename": safe}
 
 
@@ -302,5 +323,12 @@ class PostPack(BaseModel):
 def posts_pack(body: PostPack, x_worker_secret: str | None = Header(default=None)):
     """Gera o Pacote da semana (síncrono: devolve a pasta e quantos vídeos)."""
     _check_secret(x_worker_secret)
+    if tasks is None:
+        # O pacote grava na pasta de downloads do PC: na stack de controle (nuvem)
+        # não existe esse disco. Use `baixar_para_pc` / o PC local.
+        raise HTTPException(
+            status_code=501,
+            detail="Pacote da semana só roda no PC local (WORKER_ROLE=all), não na stack de controle.",
+        )
     # Roda direto na API (só baixa arquivos prontos): não espera a fila de vídeos do worker.
     return tasks.build_post_pack(body.start, body.end)
