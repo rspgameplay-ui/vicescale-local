@@ -3,9 +3,9 @@
 #   docker compose -f docker-compose.gpu.yml --env-file .env.gpu up -d --build
 #
 # Pré-requisitos na instância: driver NVIDIA + NVIDIA Container Toolkit (AMI
-# "Deep Learning Base GPU" já vem pronta) e Tailscale conectado à Oracle.
+# "Deep Learning Base GPU" já vem pronta) e Tailscale conectado ao seu PC.
 #
-# Consome só a fila `gpu` do Redis que mora na Oracle. Não roda beat nem Redis:
+# Consome só a fila `gpu` do Redis que mora no PC (docker-compose.cloud.yml). Não roda beat nem Redis:
 # a instância pode ser desligada a qualquer momento (spot) — com task_acks_late e
 # task_reject_on_worker_lost, o job interrompido volta para a fila.
 
@@ -54,9 +54,9 @@ services:
       - WHISPER_BATCH_SIZE=${WHISPER_BATCH_SIZE:-16}
       - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
       - AUTO_PUBLISH=0
-      # O master em qualidade cheia sobe para o bucket `masters` (o disco desta
-      # instância não chega ao PC); o publicador baixa de lá.
-      - MASTERS_TO_STORAGE=1
+      # Uploads e masters andam direto entre esta instância e o PC (CONTROL_API_URL,
+      # no .env.gpu): o disco daqui não chega ao PC e o Storage grátis limita a 50 MB.
+      - CONTROL_API_URL=${CONTROL_API_URL:?defina CONTROL_API_URL no .env.gpu}
     deploy:
       resources:
         reservations:

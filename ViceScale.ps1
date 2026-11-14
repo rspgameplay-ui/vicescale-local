@@ -75,9 +75,17 @@ $agPy = "C:\ViceScale\mcp-venv\Scripts\python.exe"
 $agScript = "C:\ViceScale\agendar_automatico.py"
 if ((Test-Path $agPy) -and (Test-Path $agScript)) {
     Start-Process -WindowStyle Hidden -FilePath $agPy -ArgumentList "`"$agScript`"" -RedirectStandardOutput "C:\ViceScale\agendador.log"
-    Ok "5 posts por dia (10h-22h)"
+    Ok "10 posts por dia (10h-22h)"
 } else {
     Write-Host "  (agendador não instalado - pulando)" -ForegroundColor DarkGray
+}
+
+Step "Publicador automático (Chrome)"
+$pubScript = "C:\ViceScale\publicador_chrome.py"
+Copy-Item (Join-Path $PSScriptRoot "scripts\publicador_chrome.py") $pubScript -Force
+if (Test-Path $agPy) {
+    Start-Process -WindowStyle Hidden -FilePath $agPy -ArgumentList "`"$pubScript`"" -RedirectStandardOutput "C:\ViceScale\publicador.log"
+    Ok "posta no YouTube na hora agendada (Chrome do publicador)"
 }
 
 Start-Process "http://localhost:3000"

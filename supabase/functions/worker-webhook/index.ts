@@ -31,6 +31,10 @@ type WebhookPayload = {
   description?: string;
   segments_json?: unknown;
   retention_map?: unknown;
+  copyright_risk_pct?: number;
+  copyright_reason?: string;
+  music_removed?: boolean;
+  copyright_risky?: boolean;
   hook_text?: string;
   viral_score?: number;
   viral_reasoning?: string;
@@ -100,6 +104,10 @@ Deno.serve(async (req: Request) => {
   if (payload.description !== undefined) updatePayload.description = payload.description;
   if (payload.segments_json !== undefined) updatePayload.segments_json = payload.segments_json;
   if (payload.retention_map !== undefined) updatePayload.retention_map = payload.retention_map;
+  if (typeof payload.copyright_risk_pct === "number") updatePayload.copyright_risk_pct = payload.copyright_risk_pct;
+  if (typeof payload.copyright_reason === "string") updatePayload.copyright_reason = payload.copyright_reason;
+  if (typeof payload.music_removed === "boolean") updatePayload.music_removed = payload.music_removed;
+  if (typeof payload.copyright_risky === "boolean") updatePayload.copyright_risky = payload.copyright_risky;
   if (payload.hook_text !== undefined) updatePayload.hook_text = payload.hook_text;
   if (payload.viral_score !== undefined) updatePayload.viral_score = payload.viral_score;
   if (payload.viral_reasoning !== undefined) updatePayload.viral_reasoning = payload.viral_reasoning;

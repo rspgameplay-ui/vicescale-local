@@ -94,11 +94,52 @@ export type CaptionsMode = "auto" | "on" | "off";
 export function buildSubtitleStyle(
   template: TemplateId,
   position: SubtitlePosition,
-  captions: CaptionsMode = "auto"
+  captions: CaptionsMode = "auto",
+  intensity?: Intensity
 ): Record<string, unknown> {
   const style: Record<string, unknown> = position === "auto" ? { template } : { template, position };
   if (captions !== "auto") style.captions = captions;
+  if (intensity) style.intensity = intensity;
   return style;
+}
+
+// Intensidade da edição dinâmica (espelho de services/media-worker/modules/dynamic_editor.py).
+export type Intensity = "clean" | "dynamic" | "insane";
+
+export const INTENSITIES: { id: Intensity; label: string; description: string; features: string[] }[] = [
+  {
+    id: "clean",
+    label: "Clean",
+    description: "Corte limpo e elegante: tira as pausas, zoom lento e cor suave.",
+    features: ["Pausas > 0,3s cortadas", "Ken Burns sutil", "3 palavras gigantes", "Color grade suave"],
+  },
+  {
+    id: "dynamic",
+    label: "Dynamic",
+    description: "O padrão viral: micro-cortes a cada 2-4s, ênfase com zoom, SFX e cold open.",
+    features: ["Punch-in/out a cada 2-4s", "Zoom-punch + flash nas palavras-chave", "Emojis + whoosh/ding/boom", "Cold open + loop"],
+  },
+  {
+    id: "insane",
+    label: "Insane",
+    description: "Estilo edit agressivo: shake, flashes, speed ramp e corte no beat.",
+    features: ["Micro-cortes a cada 2-3s no beat", "Shake + flash em toda ênfase", "Speed ramp nas ações", "Vinheta + grade forte"],
+  },
+];
+
+// Intensidade padrão de cada template (igual ao worker).
+export const TEMPLATE_INTENSITY: Record<TemplateId, Intensity> = {
+  hormozi_pink: "dynamic",
+  gta_vice_city: "insane",
+  mrbeast_yellow: "insane",
+  gta_green_money: "dynamic",
+  minimal_clean: "clean",
+};
+
+export function intensityFromStyle(style: Record<string, unknown> | null | undefined): Intensity {
+  const i = style?.intensity;
+  if (i === "clean" || i === "dynamic" || i === "insane") return i;
+  return TEMPLATE_INTENSITY[templateFromStyle(style)];
 }
 
 export const B_ROLL_CATEGORIES = ["GTA 6", "Subway Surfers", "Minecraft", "Satisfying", "Other"] as const;

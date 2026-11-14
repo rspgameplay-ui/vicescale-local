@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
@@ -30,7 +31,13 @@ RUN mkdir -p /usr/share/fonts/truetype/vicescale \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip pip install --default-timeout=180 --retries 10 -r requirements.txt
+
+# Edição dinâmica: librosa detecta as batidas que sincronizam os micro-cortes
+# (dynamic_editor.py). Camada separada para não reinstalar o torch a cada ajuste.
+RUN --mount=type=cache,target=/root/.cache/pip pip install --default-timeout=120 --retries 5 librosa==0.10.2.post1
+# Emojis coloridos da edição dinâmica (renderizados em PNG com Pillow).
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-color-emoji     && rm -rf /var/lib/apt/lists/* && fc-cache -f
 
 # Auto-Publisher usa o Chromium do apt (acima): o `playwright install --with-deps`
 # pede pacotes de fonte que não existem mais no Debian 13 e quebra o build.
@@ -38,6 +45,8 @@ ENV CHROMIUM_PATH=/usr/bin/chromium
 # Bibliotecas CUDA 12 (pip nvidia-*) para o faster-whisper rodar na GPU.
 ENV LD_LIBRARY_PATH=/usr/local/lib/python3.11/site-packages/nvidia/cublas/lib:/usr/local/lib/python3.11/site-packages/nvidia/cudnn/lib
 
+# Código: em produção vem do volume C:/ViceScale/build/media-worker (docker-compose.yml);
+# a cópia abaixo só serve de fallback para rodar a imagem sozinha.
 COPY . .
 
 RUN mkdir -p /tmp/vicescale

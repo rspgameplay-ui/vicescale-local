@@ -1,7 +1,7 @@
 """Agendador automático do ViceScale (liga junto com o atalho ViceScale).
 
 Todo corte pronto que ainda não tem horário entra sozinho no próximo horário
-livre do YouTube Shorts: 5 por dia entre 10h e 22h, espaçados com variação
+livre do YouTube Shorts: 10 por dia entre 10h e 22h, espaçados com variação
 natural. Roda enquanto o PC estiver ligado; ao religar, continua de onde parou
 (a agenda fica no Supabase). Uma instância só por vez.
 """
@@ -15,17 +15,37 @@ from pathlib import Path
 import httpx
 
 LOCK = Path(r"C:\ViceScale\agendador.lock")
-PER_DAY, FROM_H, TO_H = 5, 10, 22
+PER_DAY, FROM_H, TO_H = 10, 10, 22
 CHECK_EVERY_S = 120
+
+
+def pid_alive(pid: int) -> bool:
+    """No Windows, os.kill(pid, 0) NÃO testa: ele MATA o processo (TerminateProcess).
+    Aqui só consulta o status do processo, sem efeito colateral."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+    k32.CloseHandle(h)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
 
 
 def already_running() -> bool:
     if LOCK.exists():
         try:
             pid = int(LOCK.read_text())
-            os.kill(pid, 0)          # processo ainda vivo?
-            return pid != os.getpid()
-        except (ValueError, OSError):
+            if pid != os.getpid() and pid_alive(pid):
+                return True
+        except ValueError:
             pass
     LOCK.write_text(str(os.getpid()))
     return False
@@ -55,14 +75,22 @@ def next_free_slot(taken: list[datetime]) -> datetime:
         if len(used) >= PER_DAY:
             continue
         for s in day_slots(day):
-            if s > datetime.now() + timedelta(minutes=5) and all(abs((s - t).total_seconds()) > 3600 for t in used):
+            if s > datetime.now() + timedelta(minutes=5) and all(abs((s - t).total_seconds()) > 2700 for t in used):
                 return s
     raise RuntimeError("sem horário livre")
 
 
+def copyright_blocked(clip: dict) -> bool:
+    """Música detectada (Content ID) e trilha original NÃO removida: não agenda.
+    Re-renderize sem música no Editor para liberar."""
+    cr = (clip.get("retention_map") or {}).get("copyright") or {}
+    return bool(cr.get("risky")) and not cr.get("music_removed")
+
+
 def tick() -> None:
     clips = c.get(f"{URL}/rest/v1/viral_clips", params={
-        "select": "id,title,description,hook_text,created_at", "status": "eq.completed", "order": "created_at.asc"}).json()
+        "select": "id,title,description,hook_text,created_at,retention_map", "status": "eq.completed",
+        "order": "created_at.asc"}).json()
     posts = c.get(f"{URL}/rest/v1/scheduled_posts", params={"select": "clip_id,scheduled_for,status"}).json()
     scheduled = {p["clip_id"] for p in posts}
     # Ocupam horário: tudo que ainda não saiu (agendado) + o que já foi programado no Studio no futuro.
@@ -70,6 +98,8 @@ def tick() -> None:
              for p in posts if p.get("scheduled_for") and p["status"] in ("pending", "published")]
     for clip in clips:
         if clip["id"] in scheduled:
+            continue
+        if copyright_blocked(clip):
             continue
         when = next_free_slot(taken)
         taken.append(when)

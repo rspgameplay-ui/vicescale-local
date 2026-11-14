@@ -184,10 +184,32 @@ Exemplo: o usuário cola um link no Auto-Clipper.
 | `modules/video_composer.py` | **Módulo 7.** FFmpeg `filter_complex` para os 3 layouts, com barra de progresso e música com `sidechaincompress`. Testa o NVENC de verdade, codificando um frame. |
 | `modules/thumbnail_and_publisher.py` | **Módulo 8.** Thumbnail por expressão facial e publicação com Playwright (TikTok Studio, YouTube Studio, Instagram), com contexto persistente por conta. |
 | `modules/retention.py` | Gancho, corte de silêncios e hesitações via `select`/`aselect`, direção tela x rosto e mapa de retenção. |
-| `modules/audio_master.py` | Demucs (htdemucs) separa voz e jogo, a voz passa por cadeia de estúdio, o jogo recebe ducking por sidechain, e o loudness final fica em -14 LUFS com limiter em -1,5 dBTP. |
+| `modules/audio_master.py` | Demucs (htdemucs) separa os 4 stems (voz, bateria, baixo, other) **uma vez por trecho**, com cache em `<job>/stems/*.npz` compartilhado por todas as intensidades e re-renders. A voz passa por cadeia de estúdio, o jogo recebe ducking por sidechain, e o loudness final fica em -14 LUFS com limiter em -1,5 dBTP. Os mesmos stems medem o **risco de copyright** (`music_risk`): energia de bateria+baixo + a parte sustentada/tonal do "other" × cobertura da batida no trecho, comparada com `COPYRIGHT_MUSIC_THRESHOLD`. Se for arriscado (limite padrão **0,05**, rígido de propósito; `COPYRIGHT_AUTOFIX=1`), o corte inteiro sai **só com a voz** (bateria, baixo e "other" removidos), e depois do render o MP4 final é conferido de novo (`audio_master.recheck_file`): se ainda houver música, o corte fica bloqueado; com `COPYRIGHT_MUSIC_BED=1` entra a primeira faixa de `assets/music/` com ducking. |
+| `modules/dynamic_editor.py` | **Edição dinâmica** (intensidade `clean` / `dynamic` / `insane`). Na linha do tempo final monta: jump cuts (pausas cortadas com `max_pause`/`pad` menores + micro-cortes de enquadramento a cada 2-4s, punch-in/out alternado, encaixados em início de palavra ou na batida detectada pelo librosa), ênfase nas palavras-chave do Ollama (zoom-punch, shake, flash via `eq`, palavra gigante colorida no `.ass`, emoji PNG via Pillow + Noto Color Emoji, SFX), Ken Burns contínuo, speed ramp nos trechos de ação sem fala (`setpts` + `atempo`), color grade (curvas/`colorbalance`/`eq` ou LUT `.cube`), `unsharp`, vinheta, música de fundo com ducking e, num pós-processo, cold open (pico de energia nos 1-3s iniciais com texto grande + boom/whoosh) e loop no fim (`xfade` para o primeiro quadro). |
+| `modules/sfx.py` | Biblioteca local de SFX: usa arquivos CC0 em `assets/sfx/<tipo>/` quando existem; senão sintetiza whoosh, boom, ding, pop e riser com numpy (sem download, sem direitos autorais). Monta a trilha de SFX do corte. |
 | `modules/hardsubs.py` | Heurística sem OCR para detectar legenda já queimada no vídeo. |
 | `modules/scraper.py` | ViceScrap: busca e importação com yt-dlp. O Instagram usa os cookies da sessão salva. |
 | `modules/repost.py` | ViceRepost: 9:16 com fundo desfocado, legenda traduzida e crédito. As regras ficam em `/config/repost_rules.json`. |
+
+**Intensidades da edição dinâmica** (escolhidas no Auto-Clipper e no Editor; vão em `subtitle_style.intensity`; cada template tem um padrão e os presets virais também):
+
+| | `clean` | `dynamic` | `insane` |
+|---|---|---|---|
+| Pausa máxima mantida | 0,30s | 0,22s | 0,15s |
+| Micro-cortes de enquadramento | não | 2,4-3,8s (zoom 1,0-1,14) | 1,8-3,0s (zoom 1,0-1,24) + flash/whoosh no corte |
+| Ênfase nas palavras-chave | 3 palavras gigantes, punch 6% | 6 palavras, punch 12%, flash nas fortes, 4 emojis, SFX | 10 palavras, punch 20% + shake, flash em todas, 8 emojis, SFX |
+| Speed ramp | não | 1 trecho a 1,6x | até 3 trechos a 2x |
+| Corte no beat (librosa) | não | sim | sim |
+| Cold open + loop | não | sim | sim |
+| Grade / sharpen | suave / 0,35 | vivid / 0,5 | punchy + vinheta / 0,65 |
+
+**Copyright (Content ID).** O resultado fica em `retention_map.copyright` (`risk_pct`, `reason`, `risky`, `music_removed`) e, depois da migration `20260107000000_copyright_risk.sql` + deploy do `worker-webhook`, também nas colunas `copyright_risk_pct`, `copyright_reason`, `copyright_risky`, `music_removed` e `copyright_blocked` (gerada). Um corte arriscado e não corrigido **não é agendado** (`scripts/agendar_automatico.py`), **fica fora do Pacote da semana** (`build_post_pack`) e **não é publicado** (`dispatch_due_posts` devolve o post para `pending` com o motivo). O Editor e Publicações mostram o selo e o botão "Re-renderizar sem música" (`subtitle_style.strip_music = true`; `false` força manter a trilha). Para varrer os clips já prontos: `docker exec vicescale_media_worker_celery python scripts/scan_copyright.py [--write]` (mede o MP4 renderizado; `--write` grava o bloqueio). A impressão digital Chromaprint (`fpcalc`) contra as músicas dos trailers ainda **não** foi feita.
+
+**Limpeza e duração.** Antes da edição saem do corte a tela preta (`blackdetect`), a tela congelada/vinheta parada (`freezedetect`) e as frases de abertura, encerramento, branding ou patrocínio ("fala galera", "se inscreve", "ativa o sininho", "link na descrição", "patrocinado"...; `retention.junk_intervals`). Shorts têm **teto duro de 59s** (corpo cortado no fim de frase em 56s + cold open) e mínimo de 30s; vídeos longos ficam entre **5 e 8 min** (`viral_brain.CLIP_MODES`). Enquadramento: com rosto no quadro, o zoom total é limitado para manter cabeça + ombros (`zoom_cap`), ancorado na altura do rosto, sem shake em rosto grande, e o close-up caiu para 12%.
+
+**Download parcial (Auto-Clipper, modo curto).** Baixa só o `bestaudio` (`source_audio.m4a`) e gera o WAV 16 kHz; depois que o `viral_brain` escolhe as janelas, baixa só o vídeo de cada uma (`downloader.download_section`: yt-dlp `download_ranges` com 2s de margem e `force_keyframes_at_cuts`, salvo em `section_<a>_<b>.mp4`). O corte renderiza nos tempos relativos ao trecho, e o banco continua com os tempos absolutos. Modo longo, vídeo sem fala, re-render, Multiplicador e dublagem baixam o vídeo inteiro. O cache por URL (`source_url.txt`) vale para o áudio e para os trechos: o vídeo inteiro de outro job tem prioridade, depois o áudio e os trechos.
+
+Ajustes finos por job: `subtitle_style.dynamic = {"ramps": 0, "lut": "meu_lut", ...}` (qualquer chave de `INTENSITIES`). Assets opcionais em `services/media-worker/assets/` (`sfx/`, `music/`, `luts/`, ver o README da pasta). O vídeo longo usa a mesma intensidade, mas sem ramp, cold open nem loop. Para comparar as três intensidades no mesmo trecho: `docker exec vicescale_media_worker_celery python scripts/test_dynamic_render.py /tmp/vicescale/<job>/source.mp4 <início> <fim>` (saída em `/tmp/vicescale/_dynamic_test/`).
 
 **Tasks Celery** (`tasks.py`, `publisher_tasks.py`): `process_auto_clipper`, `process_rerender_clip`, `process_faceless_generator`, `process_dubbing_translator`, `process_multiply_clip`, `import_to_broll`, `download_to_pc`, `build_broll_pack`, `repost_videos`, `run_repost_rules`, `build_post_pack`, `cleanup_temp_files`, `dispatch_due_posts` e `process_scheduled_post`.
 
@@ -340,7 +362,7 @@ Na primeira execução o worker baixa os modelos do Whisper (`medium`) e do XTTS
 
 ## 13. Uso no dia a dia
 
-1. Dois cliques em **`Abrir ViceScale.bat`**. Ele sobe o Docker, os containers, o ngrok (domínio fixo), o frontend e o agendador, e abre o `localhost:3000`.
+1. Dois cliques em **`Abrir ViceScale.bat`**. Ele sobe o Docker, os containers, o ngrok (domínio fixo), o frontend e o agendador, e abre o `localhost:3000`. Com o **modo sem cliques** instalado (`instalar-sem-cliques.ps1`) nada disso é preciso: ao ligar o notebook tudo sobe sozinho e basta abrir o atalho **ViceScale**. Para processar na GPU da AWS em vez da RTX local, veja [docs/DEPLOY-NUVEM.md](docs/DEPLOY-NUVEM.md).
 2. **Auto-Clipper:** cole o link, escolha o modo e o template e clique em *Gerar Cortes Virais*.
 3. Acompanhe no **Editor**, ajuste o que precisar e re-renderize.
 4. Os cortes prontos entram sozinhos na agenda (5 por dia). Em **Publicações**, gere o *Pacote da semana* e programe no YouTube Studio, ou ligue `AUTO_PUBLISH=1` para postar pelo navegador.
@@ -354,7 +376,9 @@ Na primeira execução o worker baixa os modelos do Whisper (`medium`) e do XTTS
 |---|---|
 | `ViceScale.ps1` / `Abrir ViceScale.bat` | Sobe tudo de forma idempotente (só inicia o que estiver parado) |
 | `iniciar-frontend.ps1` | Espelha `apps/web` em `C:\ViceScale\web` a cada 3s e roda o `npm run dev` |
-| `rebuild-worker.ps1` | `robocopy` do worker para `C:\ViceScale\build`, depois `docker compose up -d --build` e `prune` |
+| `rebuild-worker.ps1` | `robocopy` do worker para `C:\ViceScale\build`, depois `docker compose up -d --build` e `prune`. Com `-Nuvem`, usa `docker-compose.cloud.yml` (imagem leve + autoscaler) |
+| `instalar-sem-cliques.ps1` | (Admin, uma vez) tarefa agendada no login, ngrok como serviço, Docker Desktop sem painel e atalho na área de trabalho. Detalhes e `-Desinstalar` em [docs/DEPLOY-NUVEM.md](docs/DEPLOY-NUVEM.md) |
+| `vicescale-silencioso.ps1` / `iniciar-frontend-prod.ps1` | Rodados pela tarefa agendada: sobem tudo sem janelas; o painel roda em produção |
 | `publicar-supabase.ps1` | Login e deploy das 2 Edge Functions a partir de `C:\ViceScale\deploy` |
 | `conectar-redes.ps1` | Login no navegador (Playwright) por rede e conta (`-Conta canal2`) |
 | `manutencao.ps1` | `prune` de imagens e cache, temporários com mais de 24h, `fstrim` e compactação do `.vhdx` do Docker (precisa de admin) |
@@ -370,11 +394,14 @@ Veja [`.env.example`](./.env.example). As principais:
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | — | Projeto da nuvem. **Nunca commitar.** |
 | `WORKER_WEBHOOK_SECRET` | — | O mesmo valor no `.env` e nos secrets das Edge Functions |
 | `OLLAMA_MODEL` | `qwen2.5:3b` | O `llama3.1` (8B) foi morto por OOM nesta máquina |
-| `WHISPER_MODEL_SIZE` | `medium` | Mais rápido que `large-v3`, com boa precisão |
+| `WHISPER_MODEL_SIZE` | `small` | 2–3x mais rápido que `medium`; precisão suficiente para legendas PT-BR |
 | `WHISPER_DEVICE` / `WHISPER_COMPUTE_TYPE` | `auto` / `int8` | |
 | `TTS_ENGINE` | `xtts_v2` | Fallback para `EDGE_TTS_VOICE=pt-BR-AntonioNeural` |
 | `AUTO_PUBLISH` | `0` (no compose) | `1` publica pelo navegador |
 | `COQUI_TOS_AGREED` | `1` (no compose) | Sem isso, o XTTS trava num `input()` |
+| `COPYRIGHT_MUSIC_THRESHOLD` | `0.05` | Fração de "música" (0-1) a partir da qual o corte é arriscado |
+| `COPYRIGHT_AUTOFIX` | `1` | Corte arriscado já sai sem a trilha original |
+| `COPYRIGHT_MUSIC_BED` | `0` | `1` põe a primeira faixa de `assets/music/` no lugar da trilha removida |
 
 ---
 
@@ -387,6 +414,11 @@ Veja [`.env.example`](./.env.example). As principais:
 - **`OLLAMA_KEEP_ALIVE=2m`** libera ~2 GB entre vídeos.
 - **ngrok com domínio fixo,** para não precisar trocar o `MEDIA_WORKER_URL` a cada reinício.
 - **Publicação manual por padrão** (`AUTO_PUBLISH=0`): o upload automatizado pelo navegador é frágil (mudanças de UI, captchas). O Pacote da semana + YouTube Studio é mais confiável.
+- **Edição dinâmica num passe só + pós-processo curto:** zoom/punch/shake/Ken Burns são um único `zoompan` com expressão por quadro (sem `split`/`concat` de dezenas de pedaços, que obrigaria o FFmpeg a guardar o vídeo inteiro na RAM). O speed ramp é um `setpts` por partes no vídeo e `atempo` no WAV. Cold open e loop precisam reordenar o vídeo, então o primeiro passe sai como intermediário quase sem perda (NVENC `constqp 17` / x264 `crf 15`) e o segundo passe aplica teaser + `xfade` com o bitrate final.
+- **SFX sintetizados por padrão:** evita baixar packs de terceiros (licença incerta) e funciona offline; quem quiser sons próprios coloca arquivos CC0 em `assets/sfx/`.
+- **Palavras-chave pelo Ollama com fallback heurístico:** se a IA falhar ou demorar, números, valores, palavras de choque e exclamações viram ênfase do mesmo jeito. O corte nunca falha por causa disso.
+- **Copyright pelos stems, sem fingerprint:** a mesma separação Demucs que já roda para o ducking diz quanto do áudio é música. Não depende de banco de músicas e pega qualquer trilha, não só as conhecidas. Remover bateria/baixo e baixar o "other" tira a melodia reconhecível pelo Content ID sem perder a voz. O bloqueio fica em `retention_map` (funciona sem migration) e é espelhado em colunas quando a migration estiver aplicada.
+- **Download parcial no Auto-Clipper:** para escolher os cortes só é preciso o áudio. Baixar o vídeo de 1 h inteiro para usar 5 trechos de 60 s era o passo mais lento do job.
 - **No Windows, use `127.0.0.1` em vez de `localhost`** (problema de IPv6 do Docker Desktop).
 
 ---

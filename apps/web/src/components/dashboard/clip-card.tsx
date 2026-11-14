@@ -59,6 +59,9 @@ export function ClipCard({ clip, onClick }: { clip: ViralClip; onClick?: () => v
               {CLIP_STATUS_LABELS[clip.status]}
             </Badge>
             {durationLabel && <span className="text-xs text-zinc-500">{durationLabel}</span>}
+            <span className="text-xs text-zinc-600" title="Data de geração">
+              {new Date(clip.created_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
+            </span>
           </div>
 
           {isActive && <Progress value={clip.progress_pct} />}

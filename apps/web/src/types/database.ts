@@ -116,6 +116,7 @@ export interface RetentionMap {
   duration_s?: number;
   audio_ducking?: { start: number; end: number }[];
   voice_separated?: boolean;
+  copyright?: { risk_pct: number; reason: string; risky: boolean; music_removed: boolean };
   edit_log?: string[];
   validation?: { duration_s: number; min_required_s: number; duration_ok: boolean; hook_sentence: string; payoff_sentence: string };
 }

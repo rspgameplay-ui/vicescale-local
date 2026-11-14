@@ -428,18 +428,19 @@ def _use_uploaded_file(source_url: str, out_dir: str) -> DownloadResult:
     file_id = os.path.basename(source_url[len(UPLOAD_SCHEME):])
     uploaded = os.path.join(uploads_dir(), file_id)
     if not os.path.exists(uploaded):
-        # Na nuvem o upload chega na stack de controle (Oracle), que o guarda no
-        # Storage: o worker GPU busca de lá e reaproveita o arquivo nos próximos jobs.
-        import supabase_client
+        # Na nuvem o upload fica no PC (stack de controle): o worker GPU o busca pela
+        # rede privada e reaproveita o arquivo nos próximos jobs (até expirar).
+        import control_link
 
+        if not control_link.enabled():
+            raise DownloadError("Arquivo enviado não encontrado (uploads expiram em 7 dias). Envie o vídeo de novo.")
         try:
-            supabase_client.download_file_streaming(
-                supabase_client.RAW_SOURCES_BUCKET, f"{supabase_client.UPLOADS_PREFIX}/{file_id}", uploaded)
-        except supabase_client.StorageObjectNotFound:
+            control_link.fetch_upload(file_id, uploaded)
+        except control_link.UploadNotFound:
             raise DownloadError(
                 "Arquivo enviado não encontrado (uploads expiram em 7 dias). Envie o vídeo de novo.") from None
-        except Exception as exc:  # noqa: BLE001 - rede/Storage fora do ar
-            raise DownloadError(f"Não consegui buscar o vídeo enviado no Storage: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - PC desligado, rede privada fora do ar
+            raise DownloadError(f"Não consegui buscar o vídeo enviado no PC: {exc}") from exc
     video_path = os.path.join(out_dir, "source.mp4")
     if _video_codec(uploaded) == "h264" and uploaded.lower().endswith(".mp4"):
         if not os.path.exists(video_path):

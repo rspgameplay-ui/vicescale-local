@@ -11,6 +11,7 @@ import re
 import uuid
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from celery_app import WORKER_ROLE, celery_app
@@ -160,22 +161,66 @@ async def upload_video(request: Request, filename: str = "video.mp4", x_worker_s
     if size == 0:
         os.remove(path)
         raise HTTPException(status_code=400, detail="Arquivo vazio")
-    if WORKER_ROLE == "control":
-        # Quem processa é o worker GPU, em outra máquina: o arquivo vai para o Storage
-        # (raw_sources/uploads/) e o disco desta VM fica livre.
-        import supabase_client
-        from starlette.concurrency import run_in_threadpool
-
-        try:
-            await run_in_threadpool(
-                supabase_client.upload_file_streaming, supabase_client.RAW_SOURCES_BUCKET,
-                f"{supabase_client.UPLOADS_PREFIX}/{file_id}", path, "application/octet-stream")
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=f"Falha ao guardar o upload no Storage: {exc}") from exc
-        finally:
-            if os.path.exists(path):
-                os.remove(path)
     return {"source_url": f"{UPLOAD_SCHEME}{file_id}", "size": size, "filename": safe}
+
+
+@app.get("/uploads/{file_id}")
+def download_upload(file_id: str, x_worker_secret: str | None = Header(default=None)):
+    """Entrega um upload ao worker GPU (modo nuvem). O arquivo fica no PC."""
+    _check_secret(x_worker_secret)
+    from modules.downloader import uploads_dir
+
+    path = os.path.join(uploads_dir(), os.path.basename(file_id))  # basename: sem sair da pasta
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Upload não encontrado")
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+MASTERS_DIR = os.getenv("MASTERS_DIR", "/renders")
+MASTER_RETENTION_DAYS = 7
+_MASTER_ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
+
+
+@app.put("/masters/{clip_id}")
+async def receive_master(clip_id: str, request: Request, x_worker_secret: str | None = Header(default=None)):
+    """Recebe do worker GPU o master em qualidade cheia (modo nuvem) e o grava em
+    /renders (C:\\ViceScale\\renders), de onde o publicador do Windows o envia ao YouTube."""
+    _check_secret(x_worker_secret)
+    if not _MASTER_ID_RE.match(clip_id):
+        raise HTTPException(status_code=400, detail="clip_id inválido")
+    if not os.path.isdir(MASTERS_DIR):
+        raise HTTPException(status_code=503, detail=f"Pasta de masters ({MASTERS_DIR}) não está montada")
+    final = os.path.join(MASTERS_DIR, f"{clip_id}.mp4")
+    part = f"{final}.part"
+    size = 0
+    try:
+        with open(part, "wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                f.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Arquivo vazio")
+        os.replace(part, final)
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+    _purge_old_masters()
+    return {"clip_id": clip_id, "size": size}
+
+
+def _purge_old_masters() -> None:
+    """Mesma regra do _save_master local: masters com mais de 7 dias saem (o publicador
+    apaga o seu ao publicar)."""
+    import time
+
+    limit = time.time() - MASTER_RETENTION_DAYS * 86400
+    try:
+        for name in os.listdir(MASTERS_DIR):
+            p = os.path.join(MASTERS_DIR, name)
+            if name.endswith(".mp4") and os.path.getmtime(p) < limit:
+                os.remove(p)
+    except OSError as exc:
+        print(f"[master] limpeza falhou: {exc}")
 
 
 @app.post("/jobs/multiply_clip")

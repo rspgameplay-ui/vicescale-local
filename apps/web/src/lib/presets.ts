@@ -2,7 +2,7 @@
 // quantidade) que já funcionam no feed de GTA 6. Aplicados no Auto-Clipper
 // com um clique (/studio/auto-clipper?preset=<id>).
 import type { LayoutMode } from "@/types/database";
-import type { SubtitlePosition, TemplateId } from "@/lib/templates";
+import type { Intensity, SubtitlePosition, TemplateId } from "@/lib/templates";
 
 export type ViralPreset = {
   id: string;
@@ -13,6 +13,7 @@ export type ViralPreset = {
   captionExample: string;
   template: TemplateId;
   position: SubtitlePosition;
+  intensity: Intensity; // edição dinâmica: clean | dynamic | insane
   layout: LayoutMode;
   clipMode: "short" | "long";
   maxClips: number;
@@ -29,6 +30,7 @@ export const VIRAL_PRESETS: ViralPreset[] = [
     captionExample: "ninguém esperava essa",
     template: "mrbeast_yellow",
     position: "bottom_third",
+    intensity: "insane",
     layout: "smart_face_crop",
     clipMode: "short",
     maxClips: 6,
@@ -43,6 +45,7 @@ export const VIRAL_PRESETS: ViralPreset[] = [
     captionExample: "olha esse detalhe no fundo",
     template: "gta_vice_city",
     position: "bottom_third",
+    intensity: "insane",
     layout: "smart_face_crop",
     clipMode: "short",
     maxClips: 5,
@@ -57,6 +60,7 @@ export const VIRAL_PRESETS: ViralPreset[] = [
     captionExample: "presta atenção nessa parte",
     template: "hormozi_pink",
     position: "center",
+    intensity: "dynamic",
     layout: "split_screen",
     clipMode: "short",
     maxClips: 5,
@@ -71,6 +75,7 @@ export const VIRAL_PRESETS: ViralPreset[] = [
     captionExample: "isso aqui é absurdo",
     template: "hormozi_pink",
     position: "bottom_third",
+    intensity: "dynamic",
     layout: "smart_face_crop",
     clipMode: "short",
     maxClips: 8,
@@ -85,6 +90,7 @@ export const VIRAL_PRESETS: ViralPreset[] = [
     captionExample: "faz exatamente isso aqui",
     template: "gta_green_money",
     position: "bottom_third",
+    intensity: "dynamic",
     layout: "smart_face_crop",
     clipMode: "short",
     maxClips: 5,
@@ -99,6 +105,7 @@ export const VIRAL_PRESETS: ViralPreset[] = [
     captionExample: "repara no canto da tela",
     template: "minimal_clean",
     position: "bottom_third",
+    intensity: "clean",
     layout: "smart_face_crop",
     clipMode: "short",
     maxClips: 4,
@@ -113,6 +120,7 @@ export const VIRAL_PRESETS: ViralPreset[] = [
     captionExample: "agora a parte mais importante",
     template: "minimal_clean",
     position: "bottom_third",
+    intensity: "clean",
     layout: "smart_face_crop",
     clipMode: "long",
     maxClips: 1,

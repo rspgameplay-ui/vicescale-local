@@ -1,7 +1,7 @@
 # Segredos locais
 .env
 .env.local
-.env.oracle
+.env.cloud
 .env.gpu
 *.env
 

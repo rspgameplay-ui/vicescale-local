@@ -1,59 +1,78 @@
-# Deploy híbrido: Oracle (controle) + AWS (GPU)
+# Modo nuvem: controle no PC + GPU na AWS sob demanda
+
+O Supabase continua sendo o da nuvem (plano grátis). O que muda é **onde roda o processamento pesado**.
 
 ```
-Oracle A1 (grátis, 24/7)                         AWS g4dn.xlarge spot (sob demanda)
-  docker-compose.oracle.yml                        docker-compose.gpu.yml
-  ├─ Redis (senha, só no IP Tailscale)  ◄────────  worker Celery (fila `gpu`)
-  ├─ control-api  (FastAPI, WORKER_ROLE=control)   └─ Ollama + Whisper + XTTS + FFmpeg
-  ├─ control-celery (beat + fila `control`)
-  └─ Supabase self-hosted + Next.js (à parte)
+Seu PC (Windows, ligado p/ publicar)                    AWS g4dn.xlarge spot (sob demanda)
+  docker-compose.cloud.yml                                docker-compose.gpu.yml
+  ├─ Redis (senha, só no IP Tailscale)  ◄── Tailscale ──► worker Celery (fila `gpu`)
+  ├─ API (WORKER_ROLE=control) ◄── ngrok ── Supabase      └─ Ollama + Whisper + XTTS + FFmpeg
+  ├─ Celery beat + fila `control` (agendamento)
+  ├─ autoscaler (liga/desliga a EC2 pela fila)            fala direto com o Supabase da nuvem
+  └─ publicador Chrome, agendador, painel (Next.js)
 ```
+
+O modo local (`docker-compose.yml`, RTX 3050) continua existindo. Use **um ou outro**.
 
 ## Papéis (`WORKER_ROLE`)
 
 | Papel | Onde | Importa | Beat | Filas |
 |---|---|---|---|---|
-| `all` (padrão) | PC local (`docker-compose.yml`) | tudo | completo | `control,gpu` |
-| `control` | Oracle | só `publisher_tasks` | agendamento + limpeza do Storage | `control` |
+| `all` (padrão) | PC, modo local | tudo | completo | `control,gpu` |
+| `control` | PC, modo nuvem | só `publisher_tasks` | agendamento + limpeza | `control` |
 | `gpu` | AWS | só `tasks` | nenhum | `gpu` |
 
-Roteamento (`celery_app.py`): `dispatch_due_posts`, `process_scheduled_post` e
-`cleanup_published_clips` → `control`; todo o resto de `tasks.*` → `gpu`.
-O PC local continua funcionando como antes (um worker, as duas filas).
+Roteamento (`celery_app.py`): `dispatch_due_posts`, `process_scheduled_post` e `cleanup_published_clips`
+→ `control`; o resto de `tasks.*` → `gpu`.
 
-## Subir a stack de controle (Oracle)
+## Arquivos grandes andam direto entre PC e GPU
 
-1. VM Ampere A1 (Ubuntu arm64), Docker e Tailscale instalados (`tailscale up`).
-2. `cp .env.oracle.example .env.oracle` e preencher `TAILSCALE_IP` (`tailscale ip -4`),
-   `REDIS_PASSWORD`, chaves do Supabase e segredo do webhook.
-3. `docker compose -f docker-compose.oracle.yml --env-file .env.oracle up -d --build`
-4. Na Security List da Oracle abra só 22 e 443. **Não abra a 6379.**
+O Storage grátis do Supabase limita arquivos a 50 MB (1 GB no total), então não serve para vídeo em
+qualidade cheia. Pela rede privada, em streaming (`services/media-worker/control_link.py`):
 
-## Subir o worker GPU (AWS)
+- **Upload do usuário (PC → GPU):** o painel envia para `/uploads` da API do PC, que guarda o arquivo.
+  O worker GPU o busca em `GET {CONTROL_API_URL}/uploads/<id>` e reaproveita enquanto existir (7 dias).
+- **Master em qualidade cheia (GPU → PC):** o worker envia `PUT {CONTROL_API_URL}/masters/<clip_id>`; a API
+  grava em `C:\ViceScale\renders`, de onde o `publicador_chrome.py` já lia. **O publicador não mudou.**
+- As duas rotas exigem o `x-worker-secret` (o mesmo segredo do webhook). O que sobe da GPU para o
+  Storage (clipe comprimido de ≤ 49 MB e thumbnail) continua como sempre.
 
-1. EC2 `g4dn.xlarge` (AMI Deep Learning Base GPU, disco gp3 100 GB), Tailscale conectado.
-2. `cp .env.gpu.example .env.gpu` e preencher `CONTROL_REDIS_URL` (mesma senha do Redis).
-3. `docker compose -f docker-compose.gpu.yml --env-file .env.gpu up -d --build`
-   (a primeira subida baixa ~10 GB de imagem e os modelos; depois ficam no EBS).
+## Passo a passo
 
-## Arquivos grandes passam pelo Storage
+### 1. Tailscale (PC e EC2)
+Conta grátis em tailscale.com; instale no PC e, depois, na EC2 (`tailscale up`). Anote `tailscale ip -4`
+do PC (é o `TAILSCALE_IP`).
 
-- **Master em qualidade cheia.** Com `MASTERS_TO_STORAGE=1` (já definido no compose GPU) o
-  worker sobe o master para `masters/<clip_id>.mp4`. O `publicador_chrome.py` (no PC) tenta,
-  nesta ordem: master local (`C:\ViceScale\renders`) → bucket `masters` → prévia comprimida.
-  Depois de publicar, apaga o master do bucket. Masters nunca publicados caem na limpeza de 7 dias.
-- **Upload de vídeo do PC (`/uploads`).** Na stack de controle a API grava o arquivo em
-  `raw_sources/uploads/<id>__<nome>` e libera o disco; o worker GPU busca de lá quando o job
-  usa `upload://...` e reaproveita o arquivo enquanto ele existir (7 dias). O front não mudou.
-- Transferências são em streaming (sem carregar o arquivo na RAM).
-- **No PC**, aponte `SUPABASE_URL` do `.env` do publicador para o Supabase da Oracle (Tailscale)
-  e aplique a migration `20260108000000_cloud_masters_uploads.sql`.
-- **Limite de arquivo:** defina `FILE_SIZE_LIMIT` >= 8 GiB no container `storage` do Supabase
-  self-hosted; o limite global vence o do bucket.
+### 2. AWS
+1. **Service Quotas → EC2 → "Running On-Demand G and VT instances" → 4 vCPUs** (pode levar dias; faça primeiro).
+2. EC2 `g4dn.xlarge`, AMI *Deep Learning Base GPU (Ubuntu)*, disco gp3 de 60 a 100 GB, **spot persistente com
+   interrupção "stop"** (ou on-demand). Sem Elastic IP.
+3. Usuário IAM com a política de [aws-iam-policy.json](aws-iam-policy.json) (troque região, conta e id da
+   instância). Guarde a chave de acesso **só no `.env` do PC**.
+4. AWS Budgets com alertas em US$ 20 e US$ 50.
+
+### 3. PC: modo nuvem
+1. Acrescente ao `.env` da raiz as variáveis de [.env.cloud.example](../.env.cloud.example) (`TAILSCALE_IP`,
+   `REDIS_PASSWORD`, `EC2_INSTANCE_ID`, `AWS_*`). Deixe `AUTOSCALER_DRY_RUN=1` no começo.
+2. Pare o modo local (`docker compose down`) e rode:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\rebuild-worker.ps1 -Nuvem -Force
+   ```
+3. `docker logs vicescale_autoscaler` deve mostrar `[dry-run] start ...` quando houver job na fila `gpu`.
+   Quando estiver certo, ponha `AUTOSCALER_DRY_RUN=0` e reinicie o container.
+
+### 4. EC2
+Docker + NVIDIA Container Toolkit (já vêm na AMI), Tailscale, o repositório e o `.env.gpu`
+(modelo em [.env.gpu.example](../.env.gpu.example)):
+```bash
+docker compose -f docker-compose.gpu.yml --env-file .env.gpu up -d --build
+```
+A primeira subida baixa ~10 GB de imagem e os modelos; depois ficam no disco entre ligar/desligar.
+Depois que o worker estiver de pé, **desligue a instância**: a partir daí o autoscaler cuida dela.
 
 ## Autoscaler da GPU (`services/autoscaler`)
 
-Serviço `autoscaler` na compose da Oracle. A cada 30 s olha a fila `gpu` no Redis:
+A cada 30 s olha a fila `gpu` no Redis:
 
 | Situação | Ação |
 |---|---|
@@ -62,27 +81,48 @@ Serviço `autoscaler` na compose da Oracle. A cada 30 s olha a fila `gpu` no Red
 | Ligada há mais de `MAX_UPTIME_HOURS` (8) | `stop_instances` (trava de custo, vale mesmo com job) |
 | Spot sem capacidade ao ligar | tenta de novo após 5 min |
 
-**Jobs órfãos.** O Celery usa `acks_late`: um job em execução fica no hash `unacked` do
-Redis. Se a EC2 for reclamada (spot) ou parada à força, o Redis só o devolveria após o
-`visibility_timeout` de 4 h. O autoscaler, com a instância PARADA (sem worker vivo),
-devolve esses jobs à fila imediatamente, do mesmo jeito que o kombu faz.
-
-**Preparar a EC2:** instância do tipo `g4dn.xlarge` com compra **spot persistente e
-comportamento de interrupção "stop"** (ou on-demand), para poder ser desligada e religada
-mantendo o disco. Crie um usuário IAM com a política de [aws-iam-policy.json](aws-iam-policy.json)
-(troque região, conta e id da instância) e coloque as chaves no `.env.oracle`. Teste primeiro
-com `AUTOSCALER_DRY_RUN=1` e leia `docker logs vicescale_autoscaler`.
+**Jobs órfãos.** O Celery usa `acks_late`: o job em execução fica no hash `unacked` do Redis. Se a EC2 for
+reclamada (spot) ou parada à força, o Redis só o devolveria após o `visibility_timeout` de 4 h. Com a
+instância PARADA (sem worker vivo), o autoscaler devolve esses jobs à fila na hora, como o kombu faz.
 
 Testes da lógica (sem AWS nem Redis reais): `cd services/autoscaler && python test_autoscaler.py`.
 
-## Pendências
+## Abrir sem cliques (Windows)
 
-1. **Pacote da semana (`/posts/pack`).** Grava na pasta de downloads do PC: na stack de
-   controle responde 501; continua só no PC local (`WORKER_ROLE=all`).
-2. **Autoscaler contra a AWS real.** A lógica foi testada com EC2 e Redis simulados; ainda
-   falta rodar de verdade (inclusive religar um spot parado e o boot do worker sozinho).
-3. **Mensagens antigas na fila padrão.** A fila padrão passou de `celery` para `control`.
-   Esvazie jobs pendentes antes de trocar o worker local, ou eles não serão consumidos.
-4. **Não testado em arm64/GPU reais.** A Dockerfile.control e as composes foram só validadas
-   na sintaxe; o build arm64 e o boot na T4 ainda precisam rodar de fato. O upload/download
-   em streaming foi testado só contra um servidor HTTP simulado, não contra o Storage real.
+Hoje abrir exige: Docker Desktop, terminal do script, ngrok, PowerShell do painel... O instalador deixa
+tudo subindo sozinho no login:
+
+```powershell
+# PowerShell como Administrador, uma vez:
+powershell -ExecutionPolicy Bypass -File .\instalar-sem-cliques.ps1 -Modo local    # ou -Modo nuvem
+```
+
+| Peça | Como fica |
+|---|---|
+| Docker Desktop | abre com o Windows, sem o painel (ajuste no `settings-store.json`, com backup) |
+| Redis, worker, autoscaler | sobem sozinhos (`restart: unless-stopped`) |
+| ngrok | serviço do Windows (usa o authtoken que você já tem; config em `C:\ViceScale\ngrok-service.yml`) |
+| Painel (Next.js) | oculto, via `iniciar-frontend-prod.ps1`: tenta o build de produção e, se falhar, cai para o modo dev (ver pendência 2) |
+| Agendador e publicador | iniciados ocultos pela tarefa agendada `ViceScale` (cada um tem trava própria) |
+| Para usar | atalho **ViceScale** na área de trabalho (abre `localhost:3000`) |
+
+O `Abrir ViceScale.bat` vira o atalho **ViceScale (consertar)**. Log: `C:\ViceScale\silencioso.log`.
+Desfazer: `.\instalar-sem-cliques.ps1 -Desinstalar`.
+
+## Pendências e riscos
+
+1. **Não rodado de ponta a ponta.** As rotas `/uploads` e `/masters` foram testadas contra a API real
+   (arquivos de 6 MB idênticos, 401 sem segredo, path traversal barrado), e a lógica do autoscaler com EC2 e
+   Redis simulados. Faltam: a AWS real, o boot do worker na T4, o Windows (instalador, tarefa, serviço ngrok).
+2. **`next build` do painel falha hoje** (testado numa cópia): `src/app/layout.tsx` usa `next/font/google`
+   (Montserrat e Anton) e o build quebra ao ler a extensão do arquivo da fonte (`TypeError ... reading '1'`
+   em `google/loader.js`). No modo dev isso é tolerado. Por isso o `iniciar-frontend-prod.ps1` cai para o dev
+   automaticamente. Para ter produção de verdade, hospede as fontes localmente (`next/font/local`, com os
+   TTFs que o worker já baixa para a imagem) — não fiz porque muda o visual/código do painel.
+3. **Pacote da semana (`/posts/pack`).** Grava na pasta de downloads do PC: na stack de controle responde 501;
+   no modo local continua funcionando.
+4. **PC desligado = nada processa:** jobs ficam na fila e a GPU não liga (o autoscaler roda no PC).
+5. **Fila antiga.** A fila padrão passou de `celery` para `control`. Esvazie jobs pendentes antes de trocar.
+6. **Upload do PC para a GPU depende da internet de casa** (a GPU busca o vídeo no PC e devolve o master).
+7. **Tailscale ao reiniciar:** o Redis escuta só no IP Tailscale; se o Docker subir antes do Tailscale
+   conectar, o container tenta de novo sozinho até o IP existir.

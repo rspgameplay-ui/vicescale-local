@@ -22,6 +22,24 @@ import { ArrowLeft, Clapperboard, Download, Flame, RotateCcw, Scissors, Trash2 }
 
 type Filter = "all" | "completed" | "active" | "failed";
 type Sort = "recent" | "score";
+type DateFilter = "any" | "today" | "yesterday" | "7d" | "day";
+
+const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+
+/** Filtro pela data de geração (created_at), no fuso local do navegador. */
+function matchesDate(clip: ViralClip, f: DateFilter, day: string): boolean {
+  if (f === "any") return true;
+  const created = new Date(clip.created_at);
+  const today = new Date();
+  if (f === "today") return dayKey(created) === dayKey(today);
+  if (f === "yesterday") {
+    const y = new Date(today);
+    y.setDate(today.getDate() - 1);
+    return dayKey(created) === dayKey(y);
+  }
+  if (f === "7d") return today.getTime() - created.getTime() <= 7 * 86400000;
+  return !day || dayKey(created) === day;
+}
 
 const isActive = (c: ViralClip) => c.status !== "completed" && c.status !== "failed";
 
@@ -41,6 +59,8 @@ function EditorPageContent() {
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [sort, setSort] = useState<Sort>("recent");
+  const [dateFilter, setDateFilter] = useState<DateFilter>("any");
+  const [day, setDay] = useState<string>(dayKey(new Date()));
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   useEffect(() => {
@@ -56,24 +76,26 @@ function EditorPageContent() {
       .then(({ data }) => setProjectName(data?.name ?? null));
   }, [projectId, clips.length]);
 
+  const datedClips = useMemo(() => clips.filter((c) => matchesDate(c, dateFilter, day)), [clips, dateFilter, day]);
+
   const counts = useMemo(
     () => ({
-      all: clips.length,
-      completed: clips.filter((c) => c.status === "completed").length,
-      active: clips.filter(isActive).length,
-      failed: clips.filter((c) => c.status === "failed").length,
+      all: datedClips.length,
+      completed: datedClips.filter((c) => c.status === "completed").length,
+      active: datedClips.filter(isActive).length,
+      failed: datedClips.filter((c) => c.status === "failed").length,
     }),
-    [clips]
+    [datedClips]
   );
 
   const visible = useMemo(() => {
-    const filtered = clips.filter((c) =>
+    const filtered = datedClips.filter((c) =>
       filter === "all" ? true : filter === "active" ? isActive(c) : c.status === filter
     );
     return sort === "score"
       ? [...filtered].sort((a, b) => (b.viral_score ?? -1) - (a.viral_score ?? -1))
       : filtered;
-  }, [clips, filter, sort]);
+  }, [datedClips, filter, sort]);
 
   useEffect(() => {
     if (!visible.length) return;
@@ -210,6 +232,27 @@ function EditorPageContent() {
               </button>
             ))}
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={dateFilter}
+            onChange={(e) => setDateFilter(e.target.value as DateFilter)}
+            className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-300 focus:outline-none"
+            aria-label="Filtrar por data de geração"
+          >
+            <option value="any">Qualquer data</option>
+            <option value="today">Gerados hoje</option>
+            <option value="yesterday">Gerados ontem</option>
+            <option value="7d">Últimos 7 dias</option>
+            <option value="day">Escolher dia...</option>
+          </select>
+          {dateFilter === "day" && (
+            <input
+              type="date"
+              value={day}
+              onChange={(e) => setDay(e.target.value)}
+              className="rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1 text-xs text-zinc-300 [color-scheme:dark] focus:outline-none"
+            />
+          )}
           <select
             value={sort}
             onChange={(e) => setSort(e.target.value as Sort)}
@@ -218,6 +261,7 @@ function EditorPageContent() {
             <option value="recent">Mais recentes</option>
             <option value="score">Maior potencial viral</option>
           </select>
+          </div>
         </div>
 
         {loading ? (

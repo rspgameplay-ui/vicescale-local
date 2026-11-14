@@ -27,6 +27,7 @@ from modules import (
     viral_brain,
     voice_cloner,
 )
+import control_link
 import supabase_client
 # O container roda em UTC: o pacote mostra os horários de Brasília (YouTube Studio do usuário).
 from zoneinfo import ZoneInfo as _ZoneInfo
@@ -92,14 +93,14 @@ def _save_master(clip_id: str, path: str) -> None:
     arquivo ao YouTube; o Supabase fica só com a prévia comprimida. Apaga masters
     com mais de MASTER_RETENTION_DAYS dias (o publicador apaga ao publicar).
 
-    Na nuvem (MASTERS_TO_STORAGE=1) o disco do worker GPU não chega ao PC: o master
-    sobe para o bucket `masters` e o publicador baixa de lá (e o apaga ao publicar)."""
-    if settings.masters_to_storage:
+    Na nuvem (CONTROL_API_URL definida) o disco do worker GPU não chega ao PC: o master
+    é enviado direto para a API do PC, que o grava em C:\\ViceScale\\renders."""
+    if control_link.enabled():
         try:
-            supabase_client.upload_file_streaming(
-                supabase_client.MASTERS_BUCKET, f"{clip_id}.mp4", path, "video/mp4")
+            control_link.push_master(clip_id, path)
         except Exception as exc:  # noqa: BLE001 - sem master o publicador usa a prévia comprimida
-            print(f"[master] não subiu {clip_id} para o Storage: {exc}")
+            print(f"[master] não enviei {clip_id} ao PC: {exc}")
+        return
     if not os.path.isdir(MASTERS_DIR):
         return
     import shutil

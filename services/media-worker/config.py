@@ -29,9 +29,11 @@ class Settings(BaseSettings):
     supabase_url: str = "http://127.0.0.1:54321"
     supabase_service_role_key: str = ""
 
-    # Nuvem: o disco do worker GPU não chega ao PC. Com 1, o master em qualidade
-    # cheia sobe para o bucket `masters` (o publicador baixa de lá e apaga).
-    masters_to_storage: bool = False
+    # Modo nuvem (worker GPU na AWS): URL da API do PC pela rede privada (Tailscale),
+    # ex.: http://100.x.y.z:8000. Por ela a GPU busca os vídeos enviados do PC e
+    # devolve o master em qualidade cheia (sem passar pelo Storage, que no plano
+    # grátis do Supabase limita arquivos a 50 MB). Vazio = tudo local.
+    control_api_url: str = ""
 
 
 settings = Settings()

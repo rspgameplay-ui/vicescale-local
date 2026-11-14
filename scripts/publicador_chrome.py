@@ -190,33 +190,6 @@ def download_clip(storage_path: str, dest: Path) -> None:
                 fh.write(chunk)
 
 
-def download_master(clip_id: str, dest: Path) -> bool:
-    """Master em qualidade cheia do bucket `masters` (worker na nuvem). False se não existe."""
-    try:
-        with http.stream("GET", f"{URL}/storage/v1/object/authenticated/masters/{clip_id}.mp4", timeout=1800) as r:
-            if r.status_code in (400, 404):
-                return False
-            if r.status_code != 200:
-                log(f"master no Storage indisponível ({r.status_code}); usando a prévia")
-                return False
-            with open(dest, "wb") as fh:
-                for chunk in r.iter_bytes(1 << 20):
-                    fh.write(chunk)
-        return dest.stat().st_size > 0
-    except httpx.HTTPError as exc:
-        log(f"falha ao baixar o master do Storage ({exc}); usando a prévia")
-        dest.unlink(missing_ok=True)
-        return False
-
-
-def delete_master(clip_id: str) -> None:
-    """Já está no YouTube: libera o espaço do bucket `masters`."""
-    try:
-        http.request("DELETE", f"{URL}/storage/v1/object/masters", json={"prefixes": [f"{clip_id}.mp4"]})
-    except httpx.HTTPError as exc:
-        log(f"não apaguei o master {clip_id} do Storage: {exc}")
-
-
 async def open_upload_dialog(page) -> None:
     """Abre a janela de envio. O Studio novo tem o botão "Enviar vídeos" (#upload-icon)
     no topo; o antigo usava Criar (#create-icon) -> menu "Enviar vídeos"."""
@@ -359,14 +332,12 @@ async def publish_youtube(video: Path, title: str, description: str, hashtags: l
 
 
 def fetch_video(clip_id: str, clip: dict, tmp: Path) -> Path:
-    """Ordem: master local (C:\\ViceScale\\renders\\<clip>.mp4, worker no PC) → master no
-    bucket `masters` (worker na nuvem, salvo como master.mp4) → prévia comprimida do Storage."""
+    """Master local em qualidade cheia (C:\\ViceScale\\renders\\<clip>.mp4) se existir;
+    senão a cópia do Supabase Storage. No modo nuvem o worker GPU envia o master para
+    essa mesma pasta (PUT /masters/<clip> na API do PC), então nada muda aqui."""
     master = MASTERS / f"{clip_id}.mp4"
     if master.exists() and master.stat().st_size > 0:
         return master
-    cloud_master = tmp / "master.mp4"
-    if download_master(clip_id, cloud_master):
-        return cloud_master
     if not clip.get("output_storage_path"):
         raise PublishError("Clip ainda não foi renderizado")
     video = tmp / "video.mp4"
@@ -419,8 +390,6 @@ def tick() -> None:
             LAST_POST_FILE.write_text(datetime.now().astimezone().isoformat())
             if video.parent == MASTERS:
                 video.unlink(missing_ok=True)  # já está no YouTube: libera o disco
-            elif video.name == "master.mp4":
-                delete_master(post["clip_id"])  # idem, no bucket `masters`
             log(f"publicado: {title!r} {url}")
         except Exception as exc:  # noqa: BLE001
             handle_failure(post["id"], str(exc) or exc.__class__.__name__)

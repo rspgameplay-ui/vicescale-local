@@ -10,6 +10,7 @@ import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from "@
 import { TemplatePicker } from "@/components/studio/template-picker";
 import { dispatchJob } from "@/lib/dispatch";
 import { PositionPicker } from "@/components/studio/position-picker";
+import { IntensityPicker } from "@/components/studio/intensity-picker";
 import {
   B_ROLL_CATEGORIES,
   DEFAULT_TEMPLATE,
@@ -17,6 +18,8 @@ import {
   type CaptionsMode,
   type SubtitlePosition,
   type TemplateId,
+  TEMPLATE_INTENSITY,
+  type Intensity,
 } from "@/lib/templates";
 import type { LayoutMode } from "@/types/database";
 import { uploadVideo } from "@/lib/upload";
@@ -62,6 +65,9 @@ function AutoClipperStudio() {
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [position, setPosition] = useState<SubtitlePosition>(preset?.position ?? "auto");
   const [captions, setCaptions] = useState<CaptionsMode>("auto");
+  const [intensity, setIntensity] = useState<Intensity>(
+    preset?.intensity ?? TEMPLATE_INTENSITY[preset?.template ?? DEFAULT_TEMPLATE]
+  );
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async () => {
@@ -89,7 +95,7 @@ function AutoClipperStudio() {
               job_type: "dubbing_translator",
               source_url: url,
               project_name: sourceKind === "file" ? file?.name : undefined,
-              subtitle_style: buildSubtitleStyle(template, position, captions),
+              subtitle_style: buildSubtitleStyle(template, position, captions, intensity),
             })
           : await dispatchJob({
               job_type: "auto_clipper",
@@ -97,7 +103,7 @@ function AutoClipperStudio() {
               project_name: sourceKind === "file" ? file?.name : undefined,
               layout_mode: layoutMode,
               b_roll_category: layoutMode === "split_screen" ? bRollCategory : undefined,
-              subtitle_style: buildSubtitleStyle(template, position, captions),
+              subtitle_style: buildSubtitleStyle(template, position, captions, intensity),
               max_clips: clipMode === "long" ? 1 : maxClips,
               clip_mode: clipMode,
             });
@@ -350,6 +356,12 @@ function AutoClipperStudio() {
         </CardHeader>
         <CardContent className="space-y-4">
           <TemplatePicker value={template} onChange={setTemplate} />
+          <div className="space-y-2">
+            <p className="text-xs font-medium text-zinc-400">
+              Intensidade da edição — jump cuts, zoom/flash/SFX nas palavras-chave, speed ramp, cold open e loop
+            </p>
+            <IntensityPicker value={intensity} onChange={setIntensity} />
+          </div>
           <div className="space-y-2">
             <p className="text-xs font-medium text-zinc-400">
               Posição da legenda — escolha onde ela não tampa rostos ou partes importantes do vídeo

@@ -6,13 +6,21 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { createClient } from "@/lib/supabase/client";
-import type { PublishPlatform, PublishStatus, ScheduledPost } from "@/types/database";
+import type { PublishPlatform, PublishStatus, RetentionMap, ScheduledPost } from "@/types/database";
+import { CopyrightBadge } from "@/components/studio/copyright-badge";
 import { BatchScheduler } from "@/components/studio/batch-scheduler";
 import { PostsCalendar } from "@/components/studio/posts-calendar";
 import { PostPack } from "@/components/studio/post-pack";
 import { CalendarClock, ExternalLink, RotateCcw, Trash2 } from "lucide-react";
 
-type PostRow = ScheduledPost & { viral_clips: { title: string | null; thumbnail_path: string | null } | null };
+type PostRow = ScheduledPost & {
+  viral_clips: {
+    title: string | null;
+    thumbnail_path: string | null;
+    retention_map: RetentionMap | null;
+    subtitle_style_json: Record<string, unknown> | null;
+  } | null;
+};
 
 const PLATFORM_LABELS: Record<PublishPlatform, string> = {
   tiktok: "TikTok",
@@ -37,7 +45,7 @@ export default function PublicacoesPage() {
     const load = async () => {
       const { data, error } = await supabase
         .from("scheduled_posts")
-        .select("*, viral_clips(title, thumbnail_path)")
+        .select("*, viral_clips(title, thumbnail_path, retention_map, subtitle_style_json)")
         .order("scheduled_for", { ascending: true });
       if (error) toast.error(error.message);
       setPosts((data as PostRow[]) ?? []);
@@ -125,6 +133,17 @@ export default function PublicacoesPage() {
                       {PLATFORM_LABELS[post.platform]} ·{" "}
                       {post.scheduled_for ? new Date(post.scheduled_for).toLocaleString("pt-BR") : "agora"}
                     </p>
+                    {post.viral_clips && (
+                      <div className="mt-1.5">
+                        <CopyrightBadge
+                          clip={{
+                            id: post.clip_id,
+                            retention_map: post.viral_clips.retention_map,
+                            subtitle_style_json: post.viral_clips.subtitle_style_json,
+                          }}
+                        />
+                      </div>
+                    )}
                   </div>
                   <Badge variant={STATUS[post.status].variant}>{STATUS[post.status].label}</Badge>
                 </div>

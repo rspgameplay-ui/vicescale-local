@@ -10,12 +10,16 @@ import { dispatchJob, type TranscriptWord } from "@/lib/dispatch";
 import {
   TEMPLATES,
   buildSubtitleStyle,
+  intensityFromStyle,
   positionFromStyle,
   templateFromStyle,
+  type Intensity,
   type SubtitlePosition,
   type TemplateId,
 } from "@/lib/templates";
 import { PositionPicker } from "@/components/studio/position-picker";
+import { IntensityPicker } from "@/components/studio/intensity-picker";
+import { CopyrightBadge } from "@/components/studio/copyright-badge";
 import type { LayoutMode, ViralClip } from "@/types/database";
 import { Download, Loader2, RefreshCw } from "lucide-react";
 
@@ -46,6 +50,7 @@ export function ClipEditor({ clip }: { clip: ViralClip }) {
   const [template, setTemplate] = useState<TemplateId>(templateFromStyle(clip.subtitle_style_json));
   const [layout, setLayout] = useState<LayoutMode>(clip.layout_mode);
   const [position, setPosition] = useState<SubtitlePosition>(positionFromStyle(clip.subtitle_style_json));
+  const [intensity, setIntensity] = useState<Intensity>(intensityFromStyle(clip.subtitle_style_json));
   const [text, setText] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
@@ -56,6 +61,7 @@ export function ClipEditor({ clip }: { clip: ViralClip }) {
     setHook(clip.hook_text ?? "");
     setTemplate(templateFromStyle(clip.subtitle_style_json));
     setPosition(positionFromStyle(clip.subtitle_style_json));
+    setIntensity(intensityFromStyle(clip.subtitle_style_json));
     setLayout(clip.layout_mode);
   }, [clip.id, clip.start_time, clip.end_time, clip.hook_text, clip.subtitle_style_json, clip.layout_mode]);
 
@@ -111,7 +117,7 @@ export function ClipEditor({ clip }: { clip: ViralClip }) {
         end_time: end,
         hook_text: hook,
         layout_mode: layout,
-        subtitle_style: buildSubtitleStyle(template, position),
+        subtitle_style: buildSubtitleStyle(template, position, "auto", intensity),
         words: edited ? retimeWords(windowWords, text) : undefined,
       });
       toast.success("Re-render enfileirado — acompanhe o progresso no card.");
@@ -131,6 +137,7 @@ export function ClipEditor({ clip }: { clip: ViralClip }) {
 
   return (
     <div className="space-y-3 border-t border-zinc-800 pt-3">
+      <CopyrightBadge clip={clip} showAction={canEdit && !busy} />
       {downloadUrl && (
         <Button asChild variant="outline" size="sm" className="w-full">
           <a href={downloadUrl}>
@@ -189,6 +196,11 @@ export function ClipEditor({ clip }: { clip: ViralClip }) {
           <div className="space-y-1">
             <p className="text-[11px] text-zinc-500">Posição da legenda</p>
             <PositionPicker value={position} onChange={setPosition} compact />
+          </div>
+
+          <div className="space-y-1">
+            <p className="text-[11px] text-zinc-500">Intensidade da edição</p>
+            <IntensityPicker value={intensity} onChange={setIntensity} compact />
           </div>
 
           <label className="block space-y-1 text-[11px] text-zinc-500">

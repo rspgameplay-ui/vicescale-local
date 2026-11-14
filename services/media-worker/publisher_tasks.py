@@ -169,16 +169,26 @@ def cleanup_published_clips(retention_days: int = PUBLISHED_RETENTION_DAYS) -> d
         client.storage.from_(RENDERED_CLIPS_BUCKET).remove([path])
         client.table("viral_clips").update({"output_storage_path": None}).eq("id", clip_id).execute()
         removed.append(clip_id)
-    # Nuvem: uploads de vídeo do PC (7 dias, como no disco local) e masters que o
-    # publicador não chegou a consumir (cortes nunca agendados/publicados).
-    purged = {}
-    for bucket, prefix in ((supabase_client.RAW_SOURCES_BUCKET, supabase_client.UPLOADS_PREFIX),
-                           (supabase_client.MASTERS_BUCKET, "")):
+    return {"removed": len(removed), "skipped": skipped, "uploads_removed": _purge_old_uploads(retention_days)}
+
+
+def _purge_old_uploads(max_age_days: float) -> int:
+    """Modo nuvem: o PC (stack de controle) guarda os vídeos enviados e a GPU os busca
+    aqui. Sem o cleanup_temp_files (que roda no worker pesado), apaga os de mais de 7 dias."""
+    import time
+
+    from modules.downloader import uploads_dir
+
+    root, limit, removed = uploads_dir(), time.time() - max_age_days * 86400, 0
+    for name in os.listdir(root):
+        path = os.path.join(root, name)
         try:
-            purged[bucket] = supabase_client.purge_older_than(bucket, prefix, retention_days)
-        except Exception as exc:  # noqa: BLE001 - bucket ainda não criado etc.: não derruba a limpeza
-            print(f"[cleanup] não limpei {bucket}: {exc}")
-    return {"removed": len(removed), "skipped": skipped, "purged": purged}
+            if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.remove(path)
+                removed += 1
+        except OSError as exc:
+            print(f"[cleanup] não removi o upload {name}: {exc}")
+    return removed
 
 
 def _update_scheduled_post(

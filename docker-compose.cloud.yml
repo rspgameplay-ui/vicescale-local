@@ -1,0 +1,124 @@
+# MODO NUVEM — controle no SEU PC (Windows) + GPU na AWS sob demanda.
+#
+# Alternativa ao docker-compose.yml (modo local, RTX 3050). Use um OU outro:
+#   docker compose -f docker-compose.cloud.yml up -d --build
+#
+# Aqui o PC NÃO roda Ollama/Whisper/TTS: fica com Redis (fila), API, agendador e o
+# autoscaler que liga/desliga a EC2 GPU. Os jobs pesados vão para a fila `gpu` e são
+# processados pelo worker da AWS (docker-compose.gpu.yml), ligado pela rede privada
+# Tailscale. O Supabase continua sendo o da nuvem, como hoje.
+#
+# Segurança: o Redis escuta SÓ no IP Tailscale do PC e exige senha. Nunca publique
+# a 6379 em 0.0.0.0 nem faça port-forward no roteador.
+#
+# Variáveis (arquivo .env da raiz, o mesmo do modo local; ver .env.cloud.example):
+#   TAILSCALE_IP, REDIS_PASSWORD, EC2_INSTANCE_ID, AWS_REGION, AWS_ACCESS_KEY_ID,
+#   AWS_SECRET_ACCESS_KEY (+ as de sempre: SUPABASE_*, WORKER_WEBHOOK_*).
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: vicescale_redis
+    restart: unless-stopped
+    ports:
+      - "${TAILSCALE_IP:?defina TAILSCALE_IP no .env (tailscale ip -4)}:6379:6379"
+    volumes:
+      - redis_data:/data
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?defina REDIS_PASSWORD no .env}
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  media-worker-api:
+    build:
+      # Cópia LOCAL sincronizada por rebuild-worker.ps1 -Nuvem (o Docker lê mal o Google Drive).
+      context: C:/ViceScale/build/media-worker
+      dockerfile: Dockerfile.control
+    image: vicescale-control:latest
+    container_name: vicescale_media_worker_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - WORKER_ROLE=control
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/1
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      # 8000: o ngrok (no host) entrega o dispatch-job do Supabase aqui; o IP Tailscale
+      # é por onde a GPU busca uploads e devolve masters (com o segredo do worker).
+      - "8000:8000"
+    volumes:
+      # Código montado da cópia local: mudar Python = só reiniciar (rebuild-worker.ps1 -Nuvem).
+      - C:/ViceScale/build/media-worker:/app
+      - worker_tmp:/tmp/vicescale
+      - C:/ViceScale/downloads:/downloads
+      - C:/ViceScale/config:/config
+      # Masters que a GPU envia: o publicador do Windows lê daqui.
+      - C:/ViceScale/renders:/renders
+      # Somente leitura: o /accounts lista as contas conectadas a partir destes arquivos.
+      - C:/ViceScale/browser_sessions:/app/browser_sessions:ro
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  media-worker-celery:
+    image: vicescale-control:latest
+    pull_policy: never
+    container_name: vicescale_media_worker_celery
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - WORKER_ROLE=control
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_BROKER_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://:${REDIS_PASSWORD}@redis:6379/1
+      # 0 = modo manual (publicador do Windows posta). 1 = postar pelo Chromium do container.
+      - AUTO_PUBLISH=0
+      # 1 = o beat também dispara o ViceRepost automático (acorda a GPU a cada 2h).
+      - REPOST_BEAT=${REPOST_BEAT:-0}
+    depends_on:
+      redis:
+        condition: service_healthy
+      media-worker-api:
+        condition: service_started
+    volumes:
+      - C:/ViceScale/build/media-worker:/app
+      - worker_tmp:/tmp/vicescale
+      - C:/ViceScale/browser_sessions:/app/browser_sessions
+      - C:/ViceScale/config:/config
+    # -B: beat de agendamento (dispatch_due_posts a cada 60 s). Só a fila `control`.
+    command: ["celery", "-A", "celery_app", "worker", "-B", "-Q", "control", "--schedule=/tmp/celerybeat-schedule", "--loglevel=info", "--concurrency=2"]
+
+  # Liga a EC2 GPU quando a fila `gpu` tem jobs e desliga após IDLE_MINUTES ociosa.
+  # Credenciais AWS só com ec2:Start/Stop/Describe nessa instância (docs/aws-iam-policy.json).
+  autoscaler:
+    build:
+      # Cópia local sincronizada por rebuild-worker.ps1 -Nuvem.
+      context: C:/ViceScale/build/autoscaler
+    image: vicescale-autoscaler:latest
+    container_name: vicescale_autoscaler
+    restart: unless-stopped
+    environment:
+      - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - EC2_INSTANCE_ID=${EC2_INSTANCE_ID:?defina EC2_INSTANCE_ID no .env}
+      - AWS_REGION=${AWS_REGION:?defina AWS_REGION no .env}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID:?defina AWS_ACCESS_KEY_ID no .env}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY:?defina AWS_SECRET_ACCESS_KEY no .env}
+      - IDLE_MINUTES=${IDLE_MINUTES:-10}
+      - MAX_UPTIME_HOURS=${MAX_UPTIME_HOURS:-8}
+      # 1 = só registra o que faria, sem ligar/desligar nada (use no primeiro teste).
+      - DRY_RUN=${AUTOSCALER_DRY_RUN:-1}
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis_data:
+  worker_tmp:
