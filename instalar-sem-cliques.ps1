@@ -12,11 +12,16 @@
 param(
     [ValidateSet("local", "nuvem")][string]$Modo = "local",
     [string]$NgrokUrl = "pointy-rehab-expansion.ngrok-free.dev",
+    # De onde copiar os scripts (padrão: a pasta deste script). Use quando o processo elevado
+    # não enxerga o Google Drive (H:): copie os arquivos para uma pasta local e aponte para ela.
+    [string]$Repo = $PSScriptRoot,
+    # Caminho REAL do repositório gravado em repo.txt (padrão: igual a -Repo).
+    [string]$RepoPath = "",
     [switch]$Desinstalar
 )
 
 $ErrorActionPreference = "Stop"
-$Repo = $PSScriptRoot
+$RepoReal = if ($RepoPath) { $RepoPath } else { $Repo }
 $Base = "C:\ViceScale"
 $Task = "ViceScale"
 $Desktop = [Environment]::GetFolderPath("Desktop")
@@ -51,9 +56,9 @@ foreach ($f in @("agendar_automatico.py", "publicador_chrome.py")) {
     $p = Join-Path $Repo "scripts\$f"
     if (Test-Path $p) { Copy-Item $p "$Base\$f" -Force }
 }
-Set-Content "$Base\repo.txt" $Repo -Encoding ascii
+Set-Content "$Base\repo.txt" $RepoReal -Encoding ascii
 Set-Content "$Base\modo.txt" $Modo -Encoding ascii
-Ok "modo=$Modo, repositório=$Repo"
+Ok "modo=$Modo, repositório=$RepoReal"
 
 # 2. Tarefa agendada no login (oculta, sem limite de tempo)
 Step "Tarefa agendada '$Task' (no login)"
@@ -70,6 +75,11 @@ $ngrok = Get-Command ngrok -ErrorAction SilentlyContinue
 $userCfg = @("$env:LOCALAPPDATA\ngrok\ngrok.yml", "$env:USERPROFILE\.ngrok2\ngrok.yml") | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $ngrok) {
     Warn "ngrok não encontrado no PATH: pulei. O script silencioso ainda sobe o ngrok escondido como plano B."
+} elseif ($ngrok.Source -match "WindowsApps") {
+    # A versão da Microsoft Store (MSIX) guarda a config num caminho isolado e roda por alias:
+    # o serviço do Windows (conta SYSTEM) não consegue usá-la. O plano B cobre: o script
+    # silencioso do login sobe o ngrok escondido e confere o túnel.
+    Warn "ngrok é a versão da Microsoft Store: não instalo como serviço. O script do login inicia o ngrok oculto (plano B)."
 } elseif (-not $userCfg) {
     Warn "não achei seu ngrok.yml (authtoken): rode 'ngrok config add-authtoken ...' e este instalador de novo."
 } else {
@@ -132,8 +142,8 @@ Step "Atalhos na área de trabalho"
 Set-Content "$Desktop\ViceScale.url" "[InternetShortcut]`r`nURL=http://localhost:3000`r`n" -Encoding ascii
 $ws = New-Object -ComObject WScript.Shell
 $lnk = $ws.CreateShortcut("$Desktop\ViceScale (consertar).lnk")
-$lnk.TargetPath = Join-Path $Repo "Abrir ViceScale.bat"
-$lnk.WorkingDirectory = $Repo
+$lnk.TargetPath = Join-Path $RepoReal "Abrir ViceScale.bat"
+$lnk.WorkingDirectory = $RepoReal
 $lnk.Description = "Sobe/repara toda a plataforma (use se algo travar)"
 $lnk.Save()
 Ok "'ViceScale' abre o painel; 'ViceScale (consertar)' reexecuta o script completo"

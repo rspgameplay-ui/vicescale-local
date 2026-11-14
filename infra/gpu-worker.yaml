@@ -1,0 +1,153 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  ViceScale - worker GPU sob demanda (g4dn.xlarge spot persistente, interrupcao "stop").
+  Sem porta aberta: acesso por SSM e Tailscale. Duas fases: LaunchInstance=false cria so a base
+  (bucket de deploy, role, grupo de seguranca) e LaunchInstance=true sobe a instancia.
+
+Parameters:
+  LaunchInstance:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: Fase 1 = false (so a base, custo zero). Fase 2 = true (cria a EC2; precisa da quota de GPU).
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet (e AZ) onde a g4dn.xlarge existe.
+  InstanceType:
+    Type: String
+    Default: g4dn.xlarge
+  VolumeSizeGiB:
+    Type: Number
+    Default: 100
+    MinValue: 100
+    Description: A AMI Deep Learning ocupa 75 GiB; imagem Docker ~16 GiB + modelos ~15 GiB.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id
+  MaxSpotPrice:
+    Type: String
+    Default: "0.30"
+    Description: Teto em USD/h do spot (on-demand da g4dn.xlarge e ~0.526).
+
+Conditions:
+  Launch: !Equals [!Ref LaunchInstance, "true"]
+
+Resources:
+  DeployBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub vicescale-deploy-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expira-pacotes-antigos
+            Status: Enabled
+            ExpirationInDays: 30
+      Tags: [{ Key: Project, Value: vicescale }]
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: vicescale-gpu-worker
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: vicescale-gpu-worker-leitura
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LerPacoteDeDeploy
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${DeployBucket}/deploy/*
+              - Sid: LerSegredosDoWorker
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/vicescale/gpu/*
+      Tags: [{ Key: Project, Value: vicescale }]
+
+  WorkerProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: vicescale-gpu-worker
+      Roles: [!Ref WorkerRole]
+
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ViceScale GPU - nenhuma porta de entrada (SSM e Tailscale saem por conexao propria)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Project, Value: vicescale }]
+
+  WorkerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: Launch
+    Properties:
+      LaunchTemplateName: vicescale-gpu-worker
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile: { Arn: !GetAtt WorkerProfile.Arn }
+        SecurityGroupIds: [!Ref WorkerSecurityGroup]
+        MetadataOptions:
+          HttpTokens: required # IMDSv2
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: !Ref VolumeSizeGiB
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        InstanceMarketOptions:
+          MarketType: spot
+          SpotOptions:
+            SpotInstanceType: persistent
+            InstanceInterruptionBehavior: stop
+            MaxPrice: !Ref MaxSpotPrice
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Project, Value: vicescale }
+              - { Key: Name, Value: vicescale-gpu }
+          - ResourceType: volume
+            Tags: [{ Key: Project, Value: vicescale }]
+
+  WorkerInstance:
+    Type: AWS::EC2::Instance
+    Condition: Launch
+    Properties:
+      SubnetId: !Ref SubnetId
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WorkerLaunchTemplate
+        Version: !GetAtt WorkerLaunchTemplate.LatestVersionNumber
+      Tags:
+        - { Key: Project, Value: vicescale }
+        - { Key: Name, Value: vicescale-gpu }
+
+Outputs:
+  DeployBucketName:
+    Value: !Ref DeployBucket
+  InstanceId:
+    Condition: Launch
+    Value: !Ref WorkerInstance
+    Description: Coloque em EC2_INSTANCE_ID no .env do PC.

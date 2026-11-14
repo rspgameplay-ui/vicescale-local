@@ -45,10 +45,22 @@ do PC (é o `TAILSCALE_IP`).
 
 ### 2. AWS
 1. **Service Quotas → EC2 → "Running On-Demand G and VT instances" → 4 vCPUs** (pode levar dias; faça primeiro).
-2. EC2 `g4dn.xlarge`, AMI *Deep Learning Base GPU (Ubuntu)*, disco gp3 de 60 a 100 GB, **spot persistente com
-   interrupção "stop"** (ou on-demand). Sem Elastic IP.
-3. Usuário IAM com a política de [aws-iam-policy.json](aws-iam-policy.json) (troque região, conta e id da
-   instância). Guarde a chave de acesso **só no `.env` do PC**.
+2. EC2 `g4dn.xlarge` pelo template [infra/gpu-worker.yaml](../infra/gpu-worker.yaml) (CloudFormation): AMI *Deep
+   Learning Base GPU (Ubuntu 22.04)*, disco gp3 de **100 GB** (a AMI sozinha ocupa 75 GB), **spot persistente com
+   interrupção "stop"**, IMDSv2, sem nenhuma porta de entrada (acesso por SSM e Tailscale) e tag `Project=vicescale`.
+   Duas fases, para não gastar antes da hora:
+   ```powershell
+   # Fase 1 (custo zero): bucket de deploy, role e grupo de segurança
+   aws cloudformation deploy --stack-name vicescale-gpu --template-file infra/gpu-worker.yaml `
+     --capabilities CAPABILITY_NAMED_IAM --region us-east-1 --profile vicescale `
+     --parameter-overrides LaunchInstance=false VpcId=<vpc> SubnetId=<subnet>
+   # Fase 2 (com a quota de GPU aprovada): cria a EC2; mesma linha com LaunchInstance=true
+   ```
+   Pedidos de quota já enviados (4 vCPUs, on-demand e spot, `us-east-1`); acompanhe em
+   `aws service-quotas list-requested-service-quota-change-history --service-code ec2`.
+3. Usuário IAM `vicescale-autoscaler` com a política de [aws-iam-policy.json](aws-iam-policy.json): só liga e desliga
+   instâncias com a tag **`Project=vicescale`** (a EC2 da GPU precisa ter essa tag). A chave de acesso fica **só no
+   `.env` do PC**.
 4. AWS Budgets com alertas em US$ 20 e US$ 50.
 
 ### 3. PC: modo nuvem
@@ -61,14 +73,18 @@ do PC (é o `TAILSCALE_IP`).
 3. `docker logs vicescale_autoscaler` deve mostrar `[dry-run] start ...` quando houver job na fila `gpu`.
    Quando estiver certo, ponha `AUTOSCALER_DRY_RUN=0` e reinicie o container.
 
-### 4. EC2
-Docker + NVIDIA Container Toolkit (já vêm na AMI), Tailscale, o repositório e o `.env.gpu`
-(modelo em [.env.gpu.example](../.env.gpu.example)):
-```bash
-docker compose -f docker-compose.gpu.yml --env-file .env.gpu up -d --build
+### 4. EC2: código, segredos e worker
+O repositório é privado, então a EC2 recebe o código por S3 e o `.env.gpu` por Parameter Store (SecureString);
+tudo sem abrir porta. No PC:
+```powershell
+# empacota o worker, envia ao S3 e grava o .env.gpu cifrado (os valores não são exibidos)
+powershell -ExecutionPolicy Bypass -File .\scripts\publicar-pacote-gpu.ps1 -TailscaleIp <ip tailscale do PC>
 ```
-A primeira subida baixa ~10 GB de imagem e os modelos; depois ficam no disco entre ligar/desligar.
-Depois que o worker estiver de pé, **desligue a instância**: a partir daí o autoscaler cuida dela.
+Na EC2, rode [infra/gpu-bootstrap.sh](../infra/gpu-bootstrap.sh) por SSM Run Command (não precisa de SSH):
+`check` (driver, Docker e GPU no container) → `tailscale-login` (imprime um link; você aprova no navegador)
+→ `deploy <bucket>` (baixa o pacote, grava o `.env.gpu`, sobe os containers e baixa o modelo do Ollama).
+A primeira subida baixa ~16 GB de imagem e os modelos (15 a 25 min); depois ficam no disco entre ligar/desligar.
+Com o worker de pé, **desligue a instância**: a partir daí o autoscaler cuida dela.
 
 ## Autoscaler da GPU (`services/autoscaler`)
 
