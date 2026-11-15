@@ -12,7 +12,7 @@ import os
 
 from celery import Celery
 from celery.signals import worker_ready
-from kombu import Queue
+from kombu import Exchange, Queue
 
 from config import settings
 
@@ -85,7 +85,15 @@ celery_app.conf.update(
     # Se o spot for interrompido no meio do job, a task volta para a fila.
     task_reject_on_worker_lost=True,
     task_default_queue=QUEUE_CONTROL,
-    task_queues=(Queue(QUEUE_CONTROL), Queue(QUEUE_GPU)),
+    # Exchange e routing key explícitos por fila. Com Queue(nome) puro, ambas herdavam o
+    # exchange/routing key padrão ("control") e o Redis ligava as DUAS filas à mesma chave:
+    # cada job ia para control E gpu (execução duplicada e GPU ligando à toa).
+    task_default_exchange=QUEUE_CONTROL,
+    task_default_routing_key=QUEUE_CONTROL,
+    task_queues=(
+        Queue(QUEUE_CONTROL, Exchange(QUEUE_CONTROL, type="direct"), routing_key=QUEUE_CONTROL),
+        Queue(QUEUE_GPU, Exchange(QUEUE_GPU, type="direct"), routing_key=QUEUE_GPU),
+    ),
     task_routes=_TASK_ROUTES,
     # O Multiplicador renderiza até 8 clips numa task, em CPU pode levar horas.
     task_soft_time_limit=60 * 60 * 3,

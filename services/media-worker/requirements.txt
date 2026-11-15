@@ -26,7 +26,8 @@ numpy==1.26.4
 # já cobrem o pipeline sem APIs pagas. Para habilitar o fallback kokoro,
 # instale `kokoro-onnx` + `soundfile` em um ambiente Python separado.
 TTS==0.22.0
-edge-tts==6.1.12
+# 6.x foi barrada pela Microsoft (403 no handshake, falta o token Sec-MS-GEC).
+edge-tts==7.2.3
 
 # Imagem / Thumbnails (usado no módulo 8, Fase 2)
 Pillow==10.4.0

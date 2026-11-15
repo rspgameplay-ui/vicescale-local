@@ -92,8 +92,15 @@ Resources:
   WorkerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
+      # A descricao e imutavel (mudar recria o grupo e a EC2): mantenha como na criacao.
       GroupDescription: ViceScale GPU - nenhuma porta de entrada (SSM e Tailscale saem por conexao propria)
       VpcId: !Ref VpcId
+      # Unica entrada: UDP do Tailscale (WireGuard), para a conexao PC <-> GPU ser direta em vez de
+      # passar pelo rele (DERP), lento para videos. O WireGuard descarta pacotes de quem nao esta
+      # autenticado na sua rede; nao ha SSH nem HTTP abertos (acesso administrativo e por SSM).
+      SecurityGroupIngress:
+        - { IpProtocol: udp, FromPort: 41641, ToPort: 41641, CidrIp: 0.0.0.0/0, Description: Tailscale WireGuard }
+        - { IpProtocol: udp, FromPort: 41641, ToPort: 41641, CidrIpv6: "::/0", Description: Tailscale WireGuard IPv6 }
       SecurityGroupEgress:
         - { IpProtocol: "-1", CidrIp: 0.0.0.0/0 }
       Tags: [{ Key: Project, Value: vicescale }]
