@@ -1,7 +1,7 @@
 """Agendador automático do ViceScale (liga junto com o atalho ViceScale).
 
 Todo corte pronto que ainda não tem horário entra sozinho no próximo horário
-livre do YouTube Shorts: 10 por dia entre 10h e 22h, espaçados com variação
+livre do YouTube Shorts: 12 por dia entre 8h e 22h, espaçados com variação
 natural. Roda enquanto o PC estiver ligado; ao religar, continua de onde parou
 (a agenda fica no Supabase). Uma instância só por vez.
 """
@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 
 LOCK = Path(r"C:\ViceScale\agendador.lock")
-PER_DAY, FROM_H, TO_H = 10, 10, 22
+PER_DAY, FROM_H, TO_H = 12, 8, 22   # 12 por dia, das 8h às 22h (~70 min entre posts; mínimo de 45)
 CHECK_EVERY_S = 120
 
 

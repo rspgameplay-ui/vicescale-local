@@ -38,9 +38,13 @@ def fetch_meta(url: str) -> dict:
     }
 
 
-def to_vertical(src: str, out: str, max_seconds: float = 180.0, credit_text: str | None = None) -> float:
+def to_vertical(src: str, out: str, max_seconds: float = 170.0, credit_text: str | None = None) -> float:
     """Vídeo vertical 1080x1920: vertical já ocupa a tela; horizontal entra no
-    centro com o próprio vídeo desfocado de fundo (formato padrão de repost)."""
+    centro com o próprio vídeo desfocado de fundo (formato padrão de repost).
+
+    `max_seconds` = 170 (mesmo teto SHORT_MAX_OUT do Auto-Clipper): o limite do Short é 3 min e
+    com exatamente 180 s o arquivo sai com 180,02 s, que o YouTube Studio mostra como 3:01 e
+    publica como vídeo comum, não como Short."""
     graph = (
         f"[0:v]split=2[bg][fg];"
         f"[bg]scale={TARGET_WIDTH}:{TARGET_HEIGHT}:force_original_aspect_ratio=increase,"
