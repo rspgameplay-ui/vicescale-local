@@ -1,4 +1,4 @@
-"""Edição dinâmica "cara de edição profissional" para os cortes virais.
+﻿"""Edição dinâmica "cara de edição profissional" para os cortes virais.
 
 Trabalha na linha do tempo FINAL do corte (já sem silêncios) e produz um
 `DynamicPlan` que o video_composer transforma em filtros FFmpeg reais e o
@@ -46,7 +46,7 @@ EMOJI_FONT_CANDIDATES = (
 INTENSITIES: dict[str, dict] = {
     "clean": {
         "label": "Clean",
-        "max_pause": 0.30, "pad": 0.12,            # corte de pausas padrão
+        "max_pause": 0.60, "pad": 0.25,            # pausas naturais; folga de 250 ms evita comer início/fim de fala
         "framing": False, "block": (3.5, 5.0), "zooms": (1.0,),
         "kenburns": 0.035,                          # zoom total ao longo do corte
         "punch": 0.06, "shake_px": 0, "flash": 0.0, "flash_min_strength": 3,
@@ -66,7 +66,7 @@ INTENSITIES: dict[str, dict] = {
         "giant_words": 6, "emoji_max": 0, "event_gap": 1.8,
         "sfx": True, "sfx_on_cuts": False,
         "ramps": 1, "ramp_speed": 1.6,
-        "beat_snap": True, "cold_open": True, "loop": True,
+        "beat_snap": True, "cold_open": False, "loop": False,
         "hook_zoom": 0.14, "hook_big": True, "transition_flash": 0.0,
         "grade": "vivid", "sharpen": 0.5, "vignette": False, "music": True,
     },
@@ -79,7 +79,7 @@ INTENSITIES: dict[str, dict] = {
         "giant_words": 7, "emoji_max": 1, "event_gap": 1.8,
         "sfx": True, "sfx_on_cuts": True,
         "ramps": 3, "ramp_speed": 2.0,
-        "beat_snap": True, "cold_open": True, "loop": True,
+        "beat_snap": True, "cold_open": False, "loop": False,
         "hook_zoom": 0.18, "hook_big": True, "transition_flash": 0.10,
         "grade": "punchy", "sharpen": 0.65, "vignette": True, "music": True,
     },
@@ -93,11 +93,11 @@ INTENSITIES["podcast"] = {
     "punch": 0.0, "shake_px": 0, "flash": 0.0, "flash_min_strength": 9,
     "giant_words": 0, "emoji_max": 0, "event_gap": 3.0,
     "sfx": True, "sfx_on_cuts": False, "ramps": 0, "ramp_speed": 1.0,
-    "beat_snap": False, "cold_open": True, "loop": True,
+    "beat_snap": False, "cold_open": False, "loop": False,
     "hook_zoom": 0.0, "hook_big": True, "transition_flash": 0.0,
     "grade": "soft", "sharpen": 0.4, "vignette": False, "music": False,
 }
-DEFAULT_INTENSITY = "dynamic"
+DEFAULT_INTENSITY = "clean"   # sem cold open/ramp/flash: mantém a ordem e o contexto original da fala
 
 
 def resolve_intensity(name: str | None, overrides: dict | None = None) -> dict:

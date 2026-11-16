@@ -455,7 +455,11 @@ Responda SOMENTE em JSON: {{"has_setup": bool, "has_payoff": bool, "standalone":
                 score = max(0, min(100, int(float(r.get("score", 60)))))
             except (TypeError, ValueError):
                 score = 60
-            return {"ok": True, "start": sents[i]["start"], "end": sents[j]["end"], "reason": last_reason,
+            # folga de respiração: início 0,3s antes e fim 0,5s depois (sem invadir a frase vizinha),
+            # para nunca comer o começo/fim da fala (Whisper marca palavras um pouco apertado)
+            lead = max(0.0, min(0.3, sents[i]["start"] - (sents[i - 1]["end"] if i > 0 else 0.0) - 0.05))
+            tail = 0.5 if j + 1 >= len(sents) else max(0.0, min(0.5, sents[j + 1]["start"] - sents[j]["end"] - 0.05))
+            return {"ok": True, "start": sents[i]["start"] - lead, "end": sents[j]["end"] + tail, "reason": last_reason,
                     "title": _shorten_title(str(r.get("title") or "").strip()) if r.get("title") else "",
                     "score": score, "hook": hook, "flags": flags, "attempts": attempt, "promise": promise}
         # conserta e tenta de novo
