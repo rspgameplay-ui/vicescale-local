@@ -4,10 +4,13 @@ Usa `yt-dlp` para baixar vídeos do YouTube, TikTok, Twitch, Kick ou Instagram
 Reels na melhor qualidade MP4 disponível, e extrai a faixa de áudio em WAV
 16kHz mono (formato ideal de entrada para o faster-whisper).
 """
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass, replace
 
@@ -168,6 +171,11 @@ def download_source_video(source_url: str, job_id: str | None = None) -> Downloa
     if _link_from_cache(source_url, out_dir):
         return download_source_video(source_url, job_id)
 
+    # Modo nuvem: plataformas como o YouTube barram IPs de datacenter ("confirme que não é
+    # um robô"). Quem baixa é o PC (IP residencial) e a GPU recebe o arquivo pela rede privada.
+    if source_url.startswith("http") and _control_enabled():
+        return _download_via_control(source_url, out_dir)
+
     ydl_opts = {
         # Prioriza explicitamente o codec H.264 (avc1): é o único que o
         # OpenCV (face_tracker.py / thumbnail_and_publisher.py) decodifica
@@ -294,7 +302,8 @@ def download_source_audio(source_url: str, job_id: str | None = None) -> Downloa
     outro da mesma URL), devolve o resultado completo (partial=False)."""
     job_id = job_id or str(uuid.uuid4())
     out_dir = _job_dir(job_id)
-    if not source_url.startswith("http"):
+    if not source_url.startswith("http") or _control_enabled():
+        # Na nuvem o PC entrega o vídeo inteiro (não há download parcial por trecho na GPU).
         return download_source_video(source_url, job_id)
     if (os.path.exists(os.path.join(out_dir, "source.mp4")) and os.path.exists(os.path.join(out_dir, "audio_16k_mono.wav"))) \
             or _link_from_cache(source_url, out_dir):
@@ -422,6 +431,82 @@ def _video_codec(path: str) -> str:
     return r.stdout.strip()
 
 
+def _control_enabled() -> bool:
+    import control_link
+
+    return control_link.enabled()
+
+
+_FETCH_LOCK = threading.Lock()
+
+
+def fetch_source_for_gpu(source_url: str) -> dict:
+    """Roda no PC (stack de controle): baixa a URL com yt-dlp (IP residencial) e deixa o
+    vídeo em uploads/, de onde a GPU o busca por `GET /uploads/<file_id>`. Reaproveita o
+    arquivo se a mesma URL já foi baixada (os metadados ficam em `<file_id>.meta.json`)."""
+    url = source_url.strip()
+    key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+    prefix = f"src-{key}__"
+    root = uploads_dir()
+    with _FETCH_LOCK:  # um download por vez: a mesma URL pedida duas vezes não baixa em dobro
+        for name in os.listdir(root):
+            meta_path = os.path.join(root, f"{name}.meta.json")
+            if name.startswith(prefix) and not name.endswith(".meta.json") and os.path.exists(meta_path):
+                os.utime(os.path.join(root, name))
+                os.utime(meta_path)
+                with open(meta_path, encoding="utf-8") as fh:
+                    return {"file_id": name, "meta": json.load(fh)}
+
+        job_id = f"fetch-{key}"
+        result = download_source_video(url, job_id=job_id)
+        meta = _load_meta(result.job_dir) or {"title": result.title}
+        ext = os.path.splitext(result.video_path)[1] or ".mp4"
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", meta.get("title") or "video")[:60].strip("_") or "video"
+        file_id = f"{prefix}{safe}{ext}"
+        dest = os.path.join(root, file_id)
+        shutil.move(result.video_path, dest)  # mesmo volume: renomeia, sem cópia
+        with open(os.path.join(root, f"{file_id}.meta.json"), "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, ensure_ascii=False)
+        shutil.rmtree(result.job_dir, ignore_errors=True)  # a limpeza de temporários só roda na GPU
+        return {"file_id": file_id, "meta": meta}
+
+
+def _download_via_control(source_url: str, out_dir: str) -> DownloadResult:
+    """Roda na GPU: pede o vídeo ao PC e o recebe pela rede privada."""
+    import control_link
+
+    try:
+        info = control_link.request_source(source_url)
+    except control_link.SourceRefused as exc:
+        raise DownloadError(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - PC desligado, rede privada fora do ar
+        raise DownloadError(f"Não consegui pedir o vídeo ao PC: {exc}") from exc
+
+    file_id, meta = info["file_id"], info.get("meta") or {}
+    fetched = os.path.join(out_dir, f"fetched{os.path.splitext(file_id)[1] or '.mp4'}")
+    try:
+        control_link.fetch_upload(file_id, fetched)
+    except Exception as exc:  # noqa: BLE001
+        raise DownloadError(f"Não consegui receber o vídeo do PC: {exc}") from exc
+
+    try:
+        result = _build_from_uploaded(fetched, file_id, out_dir)
+    finally:
+        if os.path.exists(fetched):
+            os.remove(fetched)  # source.mp4 (hardlink ou conversão) já tem o conteúdo
+
+    with open(os.path.join(out_dir, "meta.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, ensure_ascii=False)
+    _write_source_marker(out_dir, source_url)
+    return replace(
+        result,
+        title=meta.get("title") or result.title,
+        uploader=meta.get("uploader_id") or meta.get("uploader", ""),
+        webpage_url=meta.get("webpage_url", ""),
+        platform=meta.get("platform", ""),
+    )
+
+
 def _use_uploaded_file(source_url: str, out_dir: str) -> DownloadResult:
     """Vídeo enviado do PC (upload://<id>__<nome>). Celulares gravam em HEVC,
     que o OpenCV não lê com confiança: nesse caso convertemos para H.264."""
@@ -441,6 +526,10 @@ def _use_uploaded_file(source_url: str, out_dir: str) -> DownloadResult:
                 "Arquivo enviado não encontrado (uploads expiram em 7 dias). Envie o vídeo de novo.") from None
         except Exception as exc:  # noqa: BLE001 - PC desligado, rede privada fora do ar
             raise DownloadError(f"Não consegui buscar o vídeo enviado no PC: {exc}") from exc
+    return _build_from_uploaded(uploaded, file_id, out_dir)
+
+
+def _build_from_uploaded(uploaded: str, file_id: str, out_dir: str) -> DownloadResult:
     video_path = os.path.join(out_dir, "source.mp4")
     if _video_codec(uploaded) == "h264" and uploaded.lower().endswith(".mp4"):
         if not os.path.exists(video_path):

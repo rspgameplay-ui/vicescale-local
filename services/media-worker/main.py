@@ -164,6 +164,26 @@ async def upload_video(request: Request, filename: str = "video.mp4", x_worker_s
     return {"source_url": f"{UPLOAD_SCHEME}{file_id}", "size": size, "filename": safe}
 
 
+class SourceFetchRequest(BaseModel):
+    url: str
+
+
+@app.post("/sources/fetch")
+def fetch_source(body: SourceFetchRequest, x_worker_secret: str | None = Header(default=None)):
+    """Modo nuvem: a GPU (IP de datacenter, barrado pelo YouTube) pede que o PC baixe a URL.
+    O arquivo fica em uploads/ e a GPU o busca por GET /uploads/<file_id>. Função síncrona
+    de propósito: o FastAPI a roda numa thread e o download não trava a API."""
+    _check_secret(x_worker_secret)
+    if not re.match(r"^https?://", body.url.strip(), re.IGNORECASE):
+        raise HTTPException(status_code=400, detail="URL inválida")
+    from modules.downloader import DownloadError, fetch_source_for_gpu
+
+    try:
+        return fetch_source_for_gpu(body.url)
+    except DownloadError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.get("/uploads/{file_id}")
 def download_upload(file_id: str, x_worker_secret: str | None = Header(default=None)):
     """Entrega um upload ao worker GPU (modo nuvem). O arquivo fica no PC."""

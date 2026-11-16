@@ -252,6 +252,29 @@ async def _limit_banner(page) -> bool:
     return "limite diário de envios" in txt or "daily upload limit" in txt
 
 
+async def _set_video_file(page, video: Path) -> None:
+    """Escolhe o arquivo no diálogo de envio.
+
+    O Playwright, conectado por CDP, trata o Chrome como remoto e recusa arquivos acima de
+    50 MB ("Cannot transfer files larger than 50Mb to a browser not co-located"). Aqui o Chrome
+    roda nesta mesma máquina: entregamos só o CAMINHO pelo CDP (DOM.setFileInputFiles), sem
+    transferir bytes, o que dispara os mesmos eventos de uma escolha real."""
+    field = page.locator("input[type='file']").first
+    if video.stat().st_size <= 45 * 1024 * 1024:
+        await field.set_input_files(str(video), timeout=600000)
+        return
+    await field.wait_for(state="attached", timeout=60000)
+    client = await page.context.new_cdp_session(page)
+    try:
+        res = await client.send("Runtime.evaluate", {"expression": "document.querySelector(\"input[type='file']\")"})
+        object_id = (res.get("result") or {}).get("objectId")
+        if not object_id:
+            raise PublishError("Não achei o campo de arquivo no diálogo de envio do YouTube Studio")
+        await client.send("DOM.setFileInputFiles", {"files": [str(video.resolve())], "objectId": object_id})
+    finally:
+        await client.detach()
+
+
 async def publish_youtube(video: Path, title: str, description: str, hashtags: list[str], visibility: str = "PUBLIC",
                           schedule_at: datetime | None = None) -> str:
     from playwright.async_api import async_playwright
@@ -270,7 +293,7 @@ async def publish_youtube(video: Path, title: str, description: str, hashtags: l
                 raise PublishError("Sessão do YouTube expirou. Rode: publicador_chrome.py --login")
 
             await open_upload_dialog(page)
-            await page.locator("input[type='file']").first.set_input_files(str(video), timeout=600000)
+            await _set_video_file(page, video)
 
             # Limite diário: o aviso só aparece DEPOIS de escolher o arquivo, no rodapé
             # do diálogo, e trava todos os cliques. Confere por ~15 s antes de seguir.

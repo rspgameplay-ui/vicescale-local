@@ -23,6 +23,10 @@ class UploadNotFound(Exception):
     """O PC não tem esse upload (expirou ou nunca chegou)."""
 
 
+class SourceRefused(Exception):
+    """O PC não conseguiu baixar a URL (login exigido, vídeo privado, link inválido)."""
+
+
 def enabled() -> bool:
     return bool(settings.control_api_url.strip())
 
@@ -53,6 +57,18 @@ def fetch_upload(file_id: str, dest: str) -> str:
         if os.path.exists(part):
             os.remove(part)
     return dest
+
+
+def request_source(url: str) -> dict:
+    """Pede ao PC que baixe `url` (yt-dlp, IP residencial: o YouTube barra o IP da AWS).
+    Bloqueia até o download terminar; devolve {"file_id", "meta"} para `fetch_upload`."""
+    timeout = httpx.Timeout(30.0, read=3600.0, write=60.0)
+    r = httpx.post(f"{_base()}/sources/fetch", headers=_headers(), json={"url": url}, timeout=timeout)
+    if r.status_code == 422:
+        raise SourceRefused(r.json().get("detail", "O PC não conseguiu baixar este vídeo."))
+    if r.status_code != 200:
+        raise RuntimeError(f"PC respondeu {r.status_code} ao baixar o vídeo: {r.text[:200]}")
+    return r.json()
 
 
 def _iter_file(path: str):
