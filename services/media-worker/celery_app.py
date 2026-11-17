@@ -44,6 +44,7 @@ _TASK_ROUTES = {
     "tasks.dispatch_due_posts": {"queue": QUEUE_CONTROL},
     "tasks.process_scheduled_post": {"queue": QUEUE_CONTROL},
     "tasks.cleanup_published_clips": {"queue": QUEUE_CONTROL},
+    "tasks.reap_stale_jobs": {"queue": QUEUE_CONTROL},
     "tasks.*": {"queue": QUEUE_GPU},
 }
 
@@ -52,6 +53,8 @@ _BEAT_CONTROL = {
     "dispatch-due-posts": {"task": "tasks.dispatch_due_posts", "schedule": 60.0},
     # Apaga do Storage os MP4 publicados há mais de 7 dias (bucket rendered_clips).
     "cleanup-published-clips": {"task": "tasks.cleanup_published_clips", "schedule": 6 * 3600.0},
+    # Cortes/posts que ficaram "em produção" depois de o worker morrer viram `failed`.
+    "reap-stale-jobs": {"task": "tasks.reap_stale_jobs", "schedule": 900.0},
 }
 _BEAT_HEAVY = {
     # Limpa vídeos/renders temporários de jobs com mais de 24h (disco do Docker).

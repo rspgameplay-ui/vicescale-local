@@ -53,17 +53,106 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-async function callWorker(jobType: JobType, body: Record<string, unknown>) {
-  return await fetch(`${MEDIA_WORKER_URL}/jobs/${jobType}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Worker-Secret": WORKER_WEBHOOK_SECRET,
-      // ngrok free mostra uma página de aviso HTML sem esse header.
-      "ngrok-skip-browser-warning": "true",
-    },
-    body: JSON.stringify(body),
-  });
+const WORKER_TIMEOUT_MS = 20_000;
+
+// Nunca lança: worker offline, túnel caído ou timeout viram uma resposta 503, para o
+// chamador marcar o clip como `failed` (antes ele ficava `queued` para sempre).
+async function callWorker(jobType: JobType, body: Record<string, unknown>): Promise<Response> {
+  try {
+    return await fetch(`${MEDIA_WORKER_URL}/jobs/${jobType}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Worker-Secret": WORKER_WEBHOOK_SECRET,
+        // ngrok free mostra uma página de aviso HTML sem esse header.
+        "ngrok-skip-browser-warning": "true",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(WORKER_TIMEOUT_MS),
+    });
+  } catch (err) {
+    return new Response(
+      `Media Worker inacessível (PC desligado, túnel fora do ar ou timeout): ${String(err)}`,
+      { status: 503 },
+    );
+  }
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_URL_LENGTH = 2048;
+const MAX_TOPIC_LENGTH = 4000;
+const MAX_WORDS = 20_000;
+
+/** Devolve a mensagem de erro do payload, ou null se estiver válido. */
+function validatePayload(payload: DispatchPayload): string | null {
+  if (!payload || typeof payload !== "object") return "Payload inválido";
+  if (!payload.job_type || !VALID_JOB_TYPES.includes(payload.job_type)) {
+    return `job_type inválido. Use um de: ${VALID_JOB_TYPES.join(", ")}`;
+  }
+  if (payload.job_type === "auto_clipper" || payload.job_type === "dubbing_translator") {
+    if (typeof payload.source_url !== "string" || !payload.source_url.trim()) return "source_url é obrigatório";
+  }
+  if (payload.source_url !== undefined) {
+    if (typeof payload.source_url !== "string" || payload.source_url.length > MAX_URL_LENGTH) {
+      return "source_url inválido";
+    }
+    // Só links web ou um upload feito pelo painel: nada de file://, caminhos locais etc.
+    if (!/^(https?:\/\/|upload:\/\/)\S+$/i.test(payload.source_url.trim())) {
+      return "source_url deve ser um link http(s) ou um vídeo enviado pelo painel";
+    }
+  }
+  if (payload.job_type === "faceless_generator") {
+    if (typeof payload.script_topic !== "string" || !payload.script_topic.trim()) {
+      return "script_topic é obrigatório para faceless_generator";
+    }
+    if (payload.script_topic.length > MAX_TOPIC_LENGTH) return `script_topic passa de ${MAX_TOPIC_LENGTH} caracteres`;
+  }
+  if (payload.job_type === "multiply_clip" || payload.job_type === "rerender_clip") {
+    if (!payload.clip_id) return `clip_id é obrigatório para ${payload.job_type}`;
+  }
+  for (const key of ["clip_id", "project_id", "voice_profile_id"] as const) {
+    const value = payload[key];
+    if (value !== undefined && value !== null && (typeof value !== "string" || !UUID_RE.test(value))) {
+      return `${key} não é um UUID válido`;
+    }
+  }
+  if (payload.count !== undefined && !(Number.isInteger(payload.count) && payload.count >= 1 && payload.count <= 20)) {
+    return "count deve ser um inteiro entre 1 e 20";
+  }
+  if (payload.layout_mode && !VALID_LAYOUTS.includes(payload.layout_mode)) {
+    return `layout_mode inválido. Use um de: ${VALID_LAYOUTS.join(", ")}`;
+  }
+  if (
+    payload.max_clips !== undefined &&
+    !(Number.isInteger(payload.max_clips) && payload.max_clips >= 1 && payload.max_clips <= 8)
+  ) {
+    return "max_clips deve ser um inteiro entre 1 e 8";
+  }
+  if (payload.clip_mode !== undefined && !["short", "long"].includes(payload.clip_mode)) {
+    return "clip_mode deve ser 'short' ou 'long'";
+  }
+  for (const key of ["start_time", "end_time"] as const) {
+    const value = payload[key];
+    if (value !== undefined && value !== null && !(typeof value === "number" && Number.isFinite(value) && value >= 0)) {
+      return `${key} deve ser um número >= 0`;
+    }
+  }
+  if (
+    typeof payload.start_time === "number" && typeof payload.end_time === "number" &&
+    payload.end_time <= payload.start_time
+  ) {
+    return "end_time deve ser maior que start_time";
+  }
+  if (payload.words !== undefined && payload.words !== null) {
+    if (!Array.isArray(payload.words) || payload.words.length > MAX_WORDS) return "words inválido";
+  }
+  if (
+    payload.subtitle_style !== undefined && payload.subtitle_style !== null &&
+    (typeof payload.subtitle_style !== "object" || Array.isArray(payload.subtitle_style))
+  ) {
+    return "subtitle_style deve ser um objeto";
+  }
+  return null;
 }
 
 Deno.serve(async (req: Request) => {
@@ -81,33 +170,8 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
 
-  if (!payload.job_type || !VALID_JOB_TYPES.includes(payload.job_type)) {
-    return jsonResponse({ error: `job_type inválido. Use um de: ${VALID_JOB_TYPES.join(", ")}` }, 400);
-  }
-  if ((payload.job_type === "auto_clipper" || payload.job_type === "dubbing_translator") && !payload.source_url) {
-    return jsonResponse({ error: "source_url é obrigatório" }, 400);
-  }
-  if (payload.job_type === "faceless_generator" && !payload.script_topic) {
-    return jsonResponse({ error: "script_topic é obrigatório para faceless_generator" }, 400);
-  }
-  if (payload.job_type === "multiply_clip") {
-    if (!payload.clip_id) return jsonResponse({ error: "clip_id é obrigatório para multiply_clip" }, 400);
-    if (payload.count !== undefined && (payload.count < 1 || payload.count > 20)) {
-      return jsonResponse({ error: "count deve estar entre 1 e 20" }, 400);
-    }
-  }
-  if (payload.job_type === "rerender_clip" && !payload.clip_id) {
-    return jsonResponse({ error: "clip_id é obrigatório para rerender_clip" }, 400);
-  }
-  if (payload.layout_mode && !VALID_LAYOUTS.includes(payload.layout_mode)) {
-    return jsonResponse({ error: `layout_mode inválido. Use um de: ${VALID_LAYOUTS.join(", ")}` }, 400);
-  }
-  if (payload.max_clips !== undefined && (payload.max_clips < 1 || payload.max_clips > 8)) {
-    return jsonResponse({ error: "max_clips deve estar entre 1 e 8" }, 400);
-  }
-  if (payload.clip_mode !== undefined && !["short", "long"].includes(payload.clip_mode)) {
-    return jsonResponse({ error: "clip_mode deve ser 'short' ou 'long'" }, 400);
-  }
+  const invalid = validatePayload(payload);
+  if (invalid) return jsonResponse({ error: invalid }, 400);
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
     return jsonResponse({ error: "Supabase não configurado (SUPABASE_URL/SERVICE_ROLE_KEY ausentes)" }, 500);
   }
@@ -238,6 +302,10 @@ Deno.serve(async (req: Request) => {
       await supabase.from("viral_clips")
         .update({ status: "failed", error_log: `Worker dispatch failed: ${errText}` })
         .eq("id", clip.id);
+      // Projeto recém-criado sem nenhum outro clip: não fica "processando" para sempre.
+      if (!payload.project_id) {
+        await supabase.from("projects").update({ status: "failed" }).eq("id", projectId);
+      }
       return jsonResponse({ error: "Falha ao enfileirar job no Media Worker", detail: errText }, 502);
     }
 

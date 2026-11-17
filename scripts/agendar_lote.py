@@ -7,6 +7,7 @@ shorts e vídeos longos, e liga o publicador automático no fim.
 Uso (roda escondido, fecha sozinho):
     python agendar_lote.py --desde 2026-11-12T19:45-03:00 --ate 2026-11-13T01:00-03:00 --total 10
 """
+import os
 import argparse
 import subprocess
 import time
@@ -15,7 +16,18 @@ from pathlib import Path
 
 import httpx
 
-ROOT = Path(r"H:\Meu Drive\script video gta 6")
+def _project_root() -> Path:
+    """Pasta do projeto (onde fica o .env): a variável VICESCALE_ROOT, depois o repositório
+    em que este script está e, por fim, o caminho da instalação original."""
+    candidates = [os.environ.get("VICESCALE_ROOT"), Path(__file__).resolve().parents[1],
+                  r"H:\Meu Drive\script video gta 6"]
+    for candidate in candidates:
+        if candidate and (Path(candidate) / ".env").is_file():
+            return Path(candidate)
+    raise SystemExit("Não achei o .env do ViceScale. Defina VICESCALE_ROOT com a pasta do projeto.")
+
+
+ROOT = _project_root()
 PY = r"C:\ViceScale\mcp-venv\Scripts\python.exe"
 PUBLICADOR = r"C:\ViceScale\publicador_chrome.py"
 ACTIVE = {"queued", "downloading", "transcribing", "analyzing_ai", "tracking_faces", "rendering_ffmpeg",

@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { CalendarClock, Clapperboard, Film, GraduationCap, LayoutGrid, LayoutTemplate, Repeat2, Scissors, Search, Sparkles } from "lucide-react";
+import { CalendarClock, Clapperboard, Film, GraduationCap, LayoutGrid, LayoutTemplate, Menu, Repeat2, Scissors, Search, Sparkles, X } from "lucide-react";
 import { useRealtimeClips } from "@/hooks/use-realtime-clips";
 import { cn } from "@/lib/utils";
 
@@ -24,6 +24,11 @@ export function Sidebar() {
   const pathname = usePathname();
   const { clips } = useRealtimeClips();
   const [workerUp, setWorkerUp] = useState<boolean | null>(null);
+  const [queued, setQueued] = useState(0);
+  // Em telas pequenas o menu vira uma gaveta, aberta pelo botão da barra superior.
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => setOpen(false), [pathname]);
 
   const activeJobs = clips.filter((c) => c.status !== "completed" && c.status !== "failed").length;
 
@@ -31,7 +36,10 @@ export function Sidebar() {
     const check = () =>
       fetch("/api/health", { cache: "no-store" })
         .then((r) => r.json())
-        .then((h) => setWorkerUp(!!h.media_worker && !!h.ollama))
+        .then((h) => {
+          setWorkerUp(!!h.media_worker && !!h.ollama);
+          setQueued(Number(h.queued_jobs) || 0);
+        })
         .catch(() => setWorkerUp(false));
     check();
     const id = setInterval(check, 20000);
@@ -39,7 +47,54 @@ export function Sidebar() {
   }, []);
 
   return (
-    <aside className="sticky top-0 flex h-screen w-60 flex-shrink-0 flex-col border-r border-zinc-800 bg-zinc-950/80 p-4">
+    <>
+    <header className="sticky top-0 z-30 flex h-14 flex-shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950/90 px-4 backdrop-blur lg:hidden">
+      <Link href="/" className="flex items-center gap-2">
+        <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-pink-500 to-rose-600 text-sm font-black text-white shadow-glow">
+          V
+        </div>
+        <span className="text-lg font-bold tracking-tight">
+          Vice<span className="text-pink-500">Scale</span>
+        </span>
+      </Link>
+      <div className="flex items-center gap-3">
+        {activeJobs > 0 && (
+          <span className="rounded-full bg-pink-500 px-2 py-0.5 text-[11px] font-bold text-white">{activeJobs} em produção</span>
+        )}
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-label="Abrir menu"
+          aria-expanded={open}
+          className="rounded-lg border border-zinc-800 p-2 text-zinc-300 hover:bg-zinc-900"
+        >
+          <Menu className="h-5 w-5" />
+        </button>
+      </div>
+    </header>
+    {open && (
+      <button
+        type="button"
+        aria-label="Fechar menu"
+        onClick={() => setOpen(false)}
+        className="fixed inset-0 z-40 bg-black/70 backdrop-blur-sm lg:hidden"
+      />
+    )}
+    <aside
+      className={cn(
+        "fixed inset-y-0 left-0 z-50 flex h-dvh w-64 flex-shrink-0 flex-col overflow-y-auto border-r border-zinc-800 bg-zinc-950 p-4 transition-transform duration-200",
+        "lg:sticky lg:top-0 lg:z-auto lg:h-screen lg:w-60 lg:translate-x-0 lg:bg-zinc-950/80",
+        open ? "translate-x-0" : "-translate-x-full"
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen(false)}
+        aria-label="Fechar menu"
+        className="absolute right-3 top-4 rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100 lg:hidden"
+      >
+        <X className="h-5 w-5" />
+      </button>
       <Link href="/" className="mb-8 flex items-center gap-2 px-2">
         <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-gradient-to-br from-pink-500 to-rose-600 text-sm font-black text-white shadow-glow">
           V
@@ -86,8 +141,10 @@ export function Sidebar() {
         </div>
         <p className="mt-1 text-zinc-500">
           {activeJobs > 0 ? `${activeJobs} clip(s) em produção` : "Nenhum job rodando"}
+          {queued > 0 && ` · ${queued} na fila`}
         </p>
       </div>
     </aside>
+    </>
   );
 }

@@ -1,0 +1,12 @@
+# Lint do Python (worker, autoscaler, MCP e scripts). Foco em erros reais: nomes
+# indefinidos, imports mortos, armadilhas comuns. Estilo/formatação ficam livres.
+target-version = "py311"
+line-length = 140
+extend-exclude = ["apps"]
+
+[lint]
+select = ["F", "E9", "B", "PLE"]
+ignore = [
+  "B905",  # zip() sem strict: os pares vêm do mesmo cálculo
+  "B007",  # variável de laço não usada em desempacotamento de tuplas
+]

@@ -50,7 +50,7 @@ function today() {
 export default function RepostPage() {
   const [tab, setTab] = useState<"manual" | "auto">("manual");
   return (
-    <div className="mx-auto max-w-6xl space-y-6 p-8">
+    <div className="mx-auto max-w-6xl space-y-6 p-4 sm:p-6 lg:p-8">
       <div>
         <h1 className="flex items-center gap-2 text-2xl font-bold tracking-tight">
           <Repeat2 className="h-6 w-6 text-pink-500" />
@@ -69,7 +69,7 @@ export default function RepostPage() {
         </CardContent>
       </Card>
 
-      <div className="grid w-80 grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
+      <div className="grid w-full max-w-80 grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
         {(
           [
             { id: "manual", label: "Manual", icon: Repeat2 },
@@ -249,7 +249,14 @@ function AutoRepost() {
     try {
       await worker(
         "repost/auto",
-        rules.map(({ last_run, last_error, seen_count, ...r }) => r) // eslint-disable-line @typescript-eslint/no-unused-vars
+        rules.map((rule) => {
+          // Campos só de leitura (preenchidos pelo worker) não voltam no salvamento.
+          const r: Partial<Rule> = { ...rule };
+          delete r.last_run;
+          delete r.last_error;
+          delete r.seen_count;
+          return r;
+        })
       );
       const r = await worker<{ rules: Rule[] }>("repost/auto", undefined, "GET");
       setRules(r.rules);

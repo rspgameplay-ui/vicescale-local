@@ -172,6 +172,67 @@ def cleanup_published_clips(retention_days: int = PUBLISHED_RETENTION_DAYS) -> d
     return {"removed": len(removed), "skipped": skipped, "uploads_removed": _purge_old_uploads(retention_days)}
 
 
+# Nenhuma task passa de task_time_limit (3h10, celery_app.py). Um corte parado num
+# estado intermediário há mais que isso perdeu o worker (queda de energia, OOM, spot
+# interrompido sem reentrega): ninguém mais vai atualizá-lo.
+STALE_CLIP_HOURS = 4.0
+STALE_POST_HOURS = 2.0
+_ACTIVE_CLIP_STATUSES = [
+    "downloading", "transcribing", "analyzing_ai", "cloning_voice",
+    "tracking_faces", "rendering_ffmpeg", "generating_thumb",
+]
+
+
+@celery_app.task(name="tasks.reap_stale_jobs")
+def reap_stale_jobs(clip_hours: float = STALE_CLIP_HOURS, post_hours: float = STALE_POST_HOURS) -> dict:
+    """Marca como `failed` o que ficou travado, para a UI oferecer "Tentar de novo" em
+    vez de mostrar progresso eterno. `queued` não entra: a fila do Redis é persistente
+    e o job roda quando o worker voltar."""
+    client = supabase_client.get_client()
+    now = datetime.now(timezone.utc)
+
+    clips = (
+        client.table("viral_clips")
+        .update({
+            "status": "failed",
+            "error_log": "Job interrompido: o worker reiniciou ou travou no meio do processamento. Tente de novo.",
+        })
+        .in_("status", _ACTIVE_CLIP_STATUSES)
+        .lt("updated_at", (now - timedelta(hours=clip_hours)).isoformat())
+        .execute()
+        .data
+    ) or []
+    for project_id in sorted({c["project_id"] for c in clips if c.get("project_id")}):
+        _close_project_if_done(client, project_id)
+
+    # Post preso em "publishing": não dá para saber se o upload chegou a sair. Não
+    # reenvia sozinho (duplicaria o vídeo no canal); pede conferência manual.
+    posts = (
+        client.table("scheduled_posts")
+        .update({
+            "status": "failed",
+            "error_log": "Publicação interrompida no meio. Confira no canal se o vídeo saiu antes de reagendar.",
+        })
+        .eq("status", "publishing")
+        .lt("scheduled_for", (now - timedelta(hours=post_hours)).isoformat())
+        .execute()
+        .data
+    ) or []
+    if clips or posts:
+        print(f"[reaper] {len(clips)} corte(s) e {len(posts)} post(s) travados marcados como failed", flush=True)
+    return {"clips": len(clips), "posts": len(posts)}
+
+
+def _close_project_if_done(client, project_id: str) -> None:
+    """Mesma regra do worker-webhook: o projeto fecha quando todos os clips terminaram."""
+    rows = client.table("viral_clips").select("status").eq("project_id", project_id).execute().data or []
+    statuses = [r["status"] for r in rows]
+    if statuses and all(s in ("completed", "failed") for s in statuses):
+        client.table("projects").update(
+            {"status": "completed" if "completed" in statuses else "failed"}
+        ).eq("id", project_id).execute()
+
+
 def _purge_old_uploads(max_age_days: float) -> int:
     """Modo nuvem: o PC (stack de controle) guarda os vídeos enviados e a GPU os busca
     aqui. Sem o cleanup_temp_files (que roda no worker pesado), apaga os de mais de 7 dias."""

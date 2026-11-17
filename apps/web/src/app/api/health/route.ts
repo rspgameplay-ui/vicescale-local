@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 
+export const dynamic = "force-dynamic";
+
 async function pingOllama(): Promise<boolean> {
   try {
-    const res = await fetch(`${process.env.OLLAMA_BASE_URL ?? "http://localhost:11434"}/api/tags`, {
+    const res = await fetch(`${process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434"}/api/tags`, {
       cache: "no-store",
       signal: AbortSignal.timeout(3000),
     });
@@ -12,15 +14,21 @@ async function pingOllama(): Promise<boolean> {
   }
 }
 
-async function pingMediaWorker(): Promise<boolean> {
+type WorkerHealth = { up: boolean; redis: boolean; queued: number };
+
+async function pingMediaWorker(): Promise<WorkerHealth> {
   try {
-    const res = await fetch(`${process.env.MEDIA_WORKER_URL ?? "http://localhost:8000"}/health`, {
+    const res = await fetch(`${process.env.MEDIA_WORKER_URL ?? "http://127.0.0.1:8000"}/health`, {
       cache: "no-store",
       signal: AbortSignal.timeout(3000),
     });
-    return res.ok;
+    if (!res.ok) return { up: false, redis: false, queued: 0 };
+    // Workers antigos só devolvem {status}: sem `redis`, assume que a fila está de pé.
+    const body = (await res.json().catch(() => ({}))) as { redis?: boolean; queues?: Record<string, number> };
+    const queued = Object.values(body.queues ?? {}).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    return { up: true, redis: body.redis ?? true, queued };
   } catch {
-    return false;
+    return { up: false, redis: false, queued: 0 };
   }
 }
 
@@ -46,8 +54,9 @@ export async function GET() {
 
   return NextResponse.json({
     ollama,
-    media_worker: mediaWorker,
-    ffmpeg: mediaWorker, // FFmpeg vive dentro do Media Worker container
+    media_worker: mediaWorker.up && mediaWorker.redis,
+    ffmpeg: mediaWorker.up, // FFmpeg vive dentro do Media Worker container
     supabase,
+    queued_jobs: mediaWorker.queued,
   });
 }

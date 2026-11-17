@@ -78,7 +78,7 @@ export default function HomePage() {
   ];
 
   return (
-    <div className="mx-auto max-w-7xl space-y-6 p-8">
+    <div className="mx-auto max-w-7xl space-y-6 p-4 sm:p-6 lg:p-8">
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Dashboard</h1>
         <p className="text-sm text-zinc-500">Sua fábrica local de vídeos virais de GTA 6.</p>
