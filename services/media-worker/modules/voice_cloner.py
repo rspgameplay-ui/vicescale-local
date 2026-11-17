@@ -42,6 +42,17 @@ def _get_xtts_model():
     return _xtts_model
 
 
+def release_model() -> None:
+    """Solta o XTTS-v2 (~2 GB): entre uma narração e o render ninguém precisa dele."""
+    global _xtts_model
+    if _xtts_model is None:
+        return
+    _xtts_model = None
+    import gc
+
+    gc.collect()
+
+
 def prepare_speaker_sample(input_path: str, output_path: str, start_s: float = 0.0, max_seconds: float = 12.0) -> str:
     """Converte qualquer áudio/vídeo em WAV mono 22.05kHz de até ~12s — o
     formato que o XTTS espera. Amostras longas (ex: o áudio inteiro de um

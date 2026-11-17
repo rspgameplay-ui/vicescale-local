@@ -39,16 +39,34 @@ if ($Nuvem) {
     $Containers = @("vicescale_media_worker_api", "vicescale_media_worker_celery")
 }
 
-Write-Host "> Sincronizando código para $Dst" -ForegroundColor Magenta
-New-Item -ItemType Directory -Force $Dst | Out-Null
-robocopy $Src $Dst /MIR /XD __pycache__ browser_sessions .venv venv /XF *.pyc /NFL /NDL /NJH /NJS /NP /R:2 /W:2 | Out-Null
-if ($LASTEXITCODE -ge 8) { throw "Falha ao copiar o código (robocopy $LASTEXITCODE)" }
+# O espelho em C:\ViceScale\build só existe por causa do Google Drive. Com o repositório
+# num disco local (ex.: C:\dev\vicescale) o Docker lê a pasta direto: sem robocopy, sem
+# cópia duplicada. VICESCALE_NO_MIRROR=1 força esse modo; VICESCALE_NO_MIRROR=0 força o espelho.
+$OnDrive = $Root -match '(?i)\\(Meu Drive|My Drive|Google Drive|Drives compartilhados|Shared drives)(\\|$)'
+$UseMirror = if ($env:VICESCALE_NO_MIRROR -eq "1") { $false } elseif ($env:VICESCALE_NO_MIRROR -eq "0") { $true } else { $OnDrive }
+New-Item -ItemType Directory -Force (Split-Path $HashFile) | Out-Null
 
-if ($Nuvem) {
+if ($UseMirror) {
+    Write-Host "> Sincronizando código para $Dst" -ForegroundColor Magenta
+    New-Item -ItemType Directory -Force $Dst | Out-Null
+    robocopy $Src $Dst /MIR /XD __pycache__ browser_sessions .venv venv tests .pytest_cache /XF *.pyc /NFL /NDL /NJH /NJS /NP /R:2 /W:2 | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "Falha ao copiar o código (robocopy $LASTEXITCODE)" }
+} else {
+    $Dst = $Src
+    # Os docker-compose*.yml leem esta variável (padrão: C:/ViceScale/build/media-worker).
+    $env:VICESCALE_WORKER_DIR = ($Src -replace '\\', '/')
+    Write-Host "> Repositório em disco local: usando $Src direto (sem espelho)" -ForegroundColor Magenta
+    Write-Host "  Para os outros atalhos (ViceScale.ps1) usarem a mesma pasta, ponha no .env da raiz:" -ForegroundColor DarkGray
+    Write-Host "  VICESCALE_WORKER_DIR=$($env:VICESCALE_WORKER_DIR)" -ForegroundColor DarkGray
+}
+
+if ($Nuvem -and $UseMirror) {
     $AsDst = "C:\ViceScale\build\autoscaler"
     New-Item -ItemType Directory -Force $AsDst | Out-Null
     robocopy (Join-Path $Root "services\autoscaler") $AsDst /MIR /XD __pycache__ /XF *.pyc /NFL /NDL /NJH /NJS /NP /R:2 /W:2 | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Falha ao copiar o autoscaler (robocopy $LASTEXITCODE)" }
+} elseif ($Nuvem) {
+    $env:VICESCALE_AUTOSCALER_DIR = ((Join-Path $Root "services\autoscaler") -replace '\\', '/')
 }
 
 $depsHash = (Get-FileHash -Algorithm SHA256 -InputStream ([IO.MemoryStream]::new(

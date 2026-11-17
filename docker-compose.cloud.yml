@@ -36,7 +36,7 @@ services:
   media-worker-api:
     build:
       # Cópia LOCAL sincronizada por rebuild-worker.ps1 -Nuvem (o Docker lê mal o Google Drive).
-      context: C:/ViceScale/build/media-worker
+      context: ${VICESCALE_WORKER_DIR:-C:/ViceScale/build/media-worker}
       dockerfile: Dockerfile.control
     image: vicescale-control:latest
     container_name: vicescale_media_worker_api
@@ -57,14 +57,14 @@ services:
       - "8000:8000"
     volumes:
       # Código montado da cópia local: mudar Python = só reiniciar (rebuild-worker.ps1 -Nuvem).
-      - C:/ViceScale/build/media-worker:/app
+      - ${VICESCALE_WORKER_DIR:-C:/ViceScale/build/media-worker}:/app
       - worker_tmp:/tmp/vicescale
-      - C:/ViceScale/downloads:/downloads
-      - C:/ViceScale/config:/config
+      - ${VICESCALE_DATA:-C:/ViceScale}/downloads:/downloads
+      - ${VICESCALE_DATA:-C:/ViceScale}/config:/config
       # Masters que a GPU envia: o publicador do Windows lê daqui.
-      - C:/ViceScale/renders:/renders
+      - ${VICESCALE_DATA:-C:/ViceScale}/renders:/renders
       # Somente leitura: o /accounts lista as contas conectadas a partir destes arquivos.
-      - C:/ViceScale/browser_sessions:/app/browser_sessions:ro
+      - ${VICESCALE_DATA:-C:/ViceScale}/browser_sessions:/app/browser_sessions:ro
     command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 
   media-worker-celery:
@@ -89,10 +89,10 @@ services:
       media-worker-api:
         condition: service_started
     volumes:
-      - C:/ViceScale/build/media-worker:/app
+      - ${VICESCALE_WORKER_DIR:-C:/ViceScale/build/media-worker}:/app
       - worker_tmp:/tmp/vicescale
-      - C:/ViceScale/browser_sessions:/app/browser_sessions
-      - C:/ViceScale/config:/config
+      - ${VICESCALE_DATA:-C:/ViceScale}/browser_sessions:/app/browser_sessions
+      - ${VICESCALE_DATA:-C:/ViceScale}/config:/config
     # -B: beat de agendamento (dispatch_due_posts a cada 60 s). Só a fila `control`.
     command: ["celery", "-A", "celery_app", "worker", "-B", "-Q", "control", "--schedule=/tmp/celerybeat-schedule", "--loglevel=info", "--concurrency=2"]
 
@@ -101,7 +101,7 @@ services:
   autoscaler:
     build:
       # Cópia local sincronizada por rebuild-worker.ps1 -Nuvem.
-      context: C:/ViceScale/build/autoscaler
+      context: ${VICESCALE_AUTOSCALER_DIR:-C:/ViceScale/build/autoscaler}
     image: vicescale-autoscaler:latest
     container_name: vicescale_autoscaler
     restart: unless-stopped

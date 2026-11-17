@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { CalendarClock, Clapperboard, Film, GraduationCap, LayoutGrid, LayoutTemplate, Menu, Repeat2, Scissors, Search, Sparkles, X } from "lucide-react";
-import { useRealtimeClips } from "@/hooks/use-realtime-clips";
+import { useActiveJobCount } from "@/hooks/use-realtime-clips";
 import { cn } from "@/lib/utils";
 
 const NAV_ITEMS = [
@@ -22,15 +22,13 @@ const NAV_ITEMS = [
 
 export function Sidebar() {
   const pathname = usePathname();
-  const { clips } = useRealtimeClips();
+  const activeJobs = useActiveJobCount();
   const [workerUp, setWorkerUp] = useState<boolean | null>(null);
   const [queued, setQueued] = useState(0);
   // Em telas pequenas o menu vira uma gaveta, aberta pelo botão da barra superior.
   const [open, setOpen] = useState(false);
 
   useEffect(() => setOpen(false), [pathname]);
-
-  const activeJobs = clips.filter((c) => c.status !== "completed" && c.status !== "failed").length;
 
   useEffect(() => {
     const check = () =>

@@ -18,6 +18,7 @@ from modules import (
     long_horizontal,
     dynamic_editor,
     face_tracker,
+    gpu_lifecycle,
     hardsubs,
     retention,
     subtitle_engine,
@@ -1090,9 +1091,10 @@ def process_auto_clipper(
         _report_source_meta(clip_id, source_id, download_result)
 
         report_progress(clip_id, status="transcribing", progress_pct=20)
-        transcription = transcriber.transcribe_audio(download_result.audio_path)
-        words_json = transcriber.words_to_json(transcription)
-        transcriber.release_gpu()   # libera a VRAM: a IA local roda 100% na GPU (sem isso ~15% vai para CPU)
+        # Solta o Whisper ao sair: a IA local roda 100% na GPU (sem isso ~15% vai para CPU).
+        with gpu_lifecycle.gpu_stage("transcricao", release=[gpu_lifecycle.release_whisper]):
+            transcription = transcriber.transcribe_audio(download_result.audio_path)
+            words_json = transcriber.words_to_json(transcription)
         report_progress(clip_id, progress_pct=35, transcript_word_json=words_json, source_id=source_id)
 
         report_progress(clip_id, status="analyzing_ai", progress_pct=45)
@@ -1292,7 +1294,8 @@ def process_faceless_generator(
 
     try:
         report_progress(clip_id, status="analyzing_ai", progress_pct=10)
-        script = viral_brain.generate_faceless_script(script_topic)
+        with gpu_lifecycle.gpu_stage("roteiro_ia", release=[gpu_lifecycle.release_llm]):
+            script = viral_brain.generate_faceless_script(script_topic)
         hook = script.get("hook") or script_topic
         report_progress(clip_id, progress_pct=25, title=script_topic, hook_text=hook)
 
@@ -1307,11 +1310,14 @@ def process_faceless_generator(
 
         report_progress(clip_id, status="cloning_voice", progress_pct=40)
         narration_path = os.path.join(job_dir, "narration.wav")
-        voice_cloner.synthesize_narration(script["full_script"], narration_path, voice_profile)
+        with gpu_lifecycle.gpu_stage("narracao_tts", release=[gpu_lifecycle.release_tts]):
+            voice_cloner.synthesize_narration(script["full_script"], narration_path, voice_profile)
 
         report_progress(clip_id, status="transcribing", progress_pct=55)
-        narration_transcription = transcriber.transcribe_audio(narration_path, language="pt")
-        words_json = transcriber.words_to_json(narration_transcription)
+        # Whisper sai da VRAM antes do render: o NVENC precisa do espaço.
+        with gpu_lifecycle.gpu_stage("transcricao", release=[gpu_lifecycle.release_whisper]):
+            narration_transcription = transcriber.transcribe_audio(narration_path, language="pt")
+            words_json = transcriber.words_to_json(narration_transcription)
         ass_path = os.path.join(job_dir, "subtitles.ass")
         subtitle_engine.generate_ass_subtitles(words_json, ass_path, template, hook)
 
@@ -1348,8 +1354,9 @@ def process_dubbing_translator(
         _report_source_meta(clip_id, source_id, download_result)
 
         report_progress(clip_id, status="transcribing", progress_pct=25)
-        transcription = transcriber.transcribe_audio(download_result.audio_path)
-        words_json = transcriber.words_to_json(transcription)
+        with gpu_lifecycle.gpu_stage("transcricao", release=[gpu_lifecycle.release_whisper]):
+            transcription = transcriber.transcribe_audio(download_result.audio_path)
+            words_json = transcriber.words_to_json(transcription)
         report_progress(clip_id, progress_pct=35, transcript_word_json=words_json, source_id=source_id)
 
         clip_dir = os.path.join(download_result.job_dir, "clips", clip_id)
@@ -1359,7 +1366,8 @@ def process_dubbing_translator(
         if transcription.language == "pt":
             translated_text = transcription.full_text
         else:
-            translated_text = viral_brain.translate_to_portuguese(transcription.full_text)
+            with gpu_lifecycle.gpu_stage("traducao_ia", release=[gpu_lifecycle.release_llm]):
+                translated_text = viral_brain.translate_to_portuguese(transcription.full_text)
 
         report_progress(clip_id, status="cloning_voice", progress_pct=50)
         # Amostra de 12s a partir da primeira fala, para clonar o timbre original.
@@ -1368,15 +1376,17 @@ def process_dubbing_translator(
             download_result.audio_path, os.path.join(clip_dir, "speaker.wav"), start_s=first_word_s
         )
         dubbed_audio_path = os.path.join(clip_dir, "dubbed_pt.wav")
-        voice_cloner.synthesize_narration(
-            translated_text,
-            dubbed_audio_path,
-            {"engine": "xtts_v2", "language": "pt-BR", "sample_storage_path": speaker_sample},
-        )
+        with gpu_lifecycle.gpu_stage("narracao_tts", release=[gpu_lifecycle.release_tts]):
+            voice_cloner.synthesize_narration(
+                translated_text,
+                dubbed_audio_path,
+                {"engine": "xtts_v2", "language": "pt-BR", "sample_storage_path": speaker_sample},
+            )
 
         # Legenda a partir do áudio DUBLADO (os tempos do original não batem com o PT).
         report_progress(clip_id, status="transcribing", progress_pct=60)
-        dubbed_words = transcriber.words_to_json(transcriber.transcribe_audio(dubbed_audio_path, language="pt"))
+        with gpu_lifecycle.gpu_stage("transcricao", release=[gpu_lifecycle.release_whisper]):
+            dubbed_words = transcriber.words_to_json(transcriber.transcribe_audio(dubbed_audio_path, language="pt"))
         ass_path = os.path.join(clip_dir, "subtitles.ass")
         subtitle_engine.generate_ass_subtitles(dubbed_words, ass_path, template)
 
@@ -1523,7 +1533,8 @@ def process_multiply_clip(
     segments = clip.get("segments_json") or None
     start, end = float(clip["start_time"]), float(clip["end_time"])
     excerpt = " ".join(w["word"] for w in words_json if start * 1000 <= w["start_ms"] < end * 1000)
-    variants = viral_brain.generate_variations(excerpt, clip.get("title") or "Corte", count)
+    with gpu_lifecycle.gpu_stage("variacoes_ia", release=[gpu_lifecycle.release_llm]):
+        variants = viral_brain.generate_variations(excerpt, clip.get("title") or "Corte", count)
     credit = downloader.credit_line(download_result)
     for v in variants:
         if credit and credit not in v["description"]:

@@ -13,6 +13,28 @@ from config import settings
 _last_mark: dict[str, tuple[float, str]] = {}
 
 
+# Relógio do "tempo de render por corte": do começo do tracking/render até o `completed`.
+_render_started: dict[str, float] = {}
+_RENDER_START_STATUSES = ("tracking_faces", "rendering_ffmpeg")
+
+
+def _track_render_time(clip_id: str, fields: dict) -> None:
+    """Alimenta a telemetria do /health (tempo médio por corte e uso de VRAM)."""
+    status = fields.get("status")
+    try:
+        import telemetry
+
+        if status in _RENDER_START_STATUSES:
+            _render_started.setdefault(clip_id, time.monotonic())
+        elif status == "completed" and clip_id in _render_started:
+            telemetry.record_render(time.monotonic() - _render_started.pop(clip_id))
+        elif status == "failed":
+            _render_started.pop(clip_id, None)
+        telemetry.publish_gpu()
+    except Exception as exc:  # noqa: BLE001 - telemetria nunca derruba o pipeline
+        print(f"[webhook_client] telemetria falhou: {exc}", flush=True)
+
+
 def _log_timing(clip_id: str, fields: dict) -> None:
     now = time.monotonic()
     label = f"{fields.get('status', '')}@{fields.get('progress_pct', '')}"
@@ -54,6 +76,7 @@ def report_progress(clip_id: str, **fields) -> bool:
     crescente) e, se não der, apenas loga. Devolve True se o webhook aceitou.
     """
     _log_timing(clip_id, fields)
+    _track_render_time(clip_id, fields)
     payload = {"clip_id": clip_id, **fields}
     terminal = fields.get("status") in ("completed", "failed")
     attempts = _TERMINAL_ATTEMPTS if terminal else _PROGRESS_ATTEMPTS

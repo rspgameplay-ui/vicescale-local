@@ -11,7 +11,7 @@ Papéis (variável WORKER_ROLE):
 import os
 
 from celery import Celery
-from celery.signals import worker_ready
+from celery.signals import task_postrun, worker_ready
 from kombu import Exchange, Queue
 
 from config import settings
@@ -114,3 +114,18 @@ def _cleanup_on_gpu_boot(**_kwargs) -> None:
     temporários de jobs antigos toda vez que sobe."""
     if WORKER_ROLE == "gpu":
         celery_app.send_task("tasks.cleanup_temp_files", queue=QUEUE_GPU)
+
+
+_HEAVY_TASK_PREFIX = "tasks.process_"
+
+
+@task_postrun.connect
+def _release_gpu_after_job(task=None, **_kwargs) -> None:
+    """Fim de job pesado: nenhum modelo fica na VRAM/RAM enquanto o worker espera o
+    próximo (o Ollama e o NVENC do job seguinte começam com a placa livre)."""
+    name = getattr(task, "name", "") or ""
+    if WORKER_ROLE == "control" or not name.startswith(_HEAVY_TASK_PREFIX) or name == "tasks.process_scheduled_post":
+        return
+    from modules import gpu_lifecycle
+
+    gpu_lifecycle.release_all()

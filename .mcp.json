@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "vicescale": {
-      "command": "C:\\ViceScale\\mcp-venv\\Scripts\\python.exe",
-      "args": ["H:\\Meu Drive\\script video gta 6\\services\\mcp\\vicescale_mcp.py"]
+      "command": "${VICESCALE_MCP_PYTHON:-C:\\ViceScale\\mcp-venv\\Scripts\\python.exe}",
+      "args": ["${VICESCALE_ROOT:-H:\\Meu Drive\\script video gta 6}/services/mcp/vicescale_mcp.py"]
     }
   }
 }

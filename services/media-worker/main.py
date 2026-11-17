@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from celery_app import WORKER_ROLE, celery_app
 from config import settings
+import telemetry
 import publisher_tasks  # noqa: F401 - garante registro da task de publicação
 
 # Na stack de controle (Oracle/arm64) o tasks.py não é importado: ele puxa
@@ -123,6 +124,8 @@ def health():
         "redis": queues is not None,
         "queues": queues or {},
         "ollama_base_url": settings.ollama_base_url,
+        # VRAM (publicada pelo worker Celery), disco livre da pasta de jobs e tempo médio por corte.
+        "telemetry": telemetry.snapshot(),
     }
 
 

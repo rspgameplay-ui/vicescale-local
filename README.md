@@ -188,6 +188,7 @@ Exemplo: o usuário cola um link no Auto-Clipper.
 | `modules/audio_master.py` | Demucs (htdemucs) separa os 4 stems (voz, bateria, baixo, other) **uma vez por trecho**, com cache em `<job>/stems/*.npz` compartilhado por todas as intensidades e re-renders. A voz passa por cadeia de estúdio, o jogo recebe ducking por sidechain, e o loudness final fica em -14 LUFS com limiter em -1,5 dBTP. Os mesmos stems medem o **risco de copyright** (`music_risk`): energia de bateria+baixo + a parte sustentada/tonal do "other" × cobertura da batida no trecho, comparada com `COPYRIGHT_MUSIC_THRESHOLD`. Se for arriscado (limite padrão **0,05**, rígido de propósito; `COPYRIGHT_AUTOFIX=1`), o corte inteiro sai **só com a voz** (bateria, baixo e "other" removidos), e depois do render o MP4 final é conferido de novo (`audio_master.recheck_file`): se ainda houver música, o corte fica bloqueado; com `COPYRIGHT_MUSIC_BED=1` entra a primeira faixa de `assets/music/` com ducking. |
 | `modules/dynamic_editor.py` | **Edição dinâmica** (intensidade `clean` / `dynamic` / `insane`). Na linha do tempo final monta: jump cuts (pausas cortadas com `max_pause`/`pad` menores + micro-cortes de enquadramento a cada 2-4s, punch-in/out alternado, encaixados em início de palavra ou na batida detectada pelo librosa), ênfase nas palavras-chave do Ollama (zoom-punch, shake, flash via `eq`, palavra gigante colorida no `.ass`, emoji PNG via Pillow + Noto Color Emoji, SFX), Ken Burns contínuo, speed ramp nos trechos de ação sem fala (`setpts` + `atempo`), color grade (curvas/`colorbalance`/`eq` ou LUT `.cube`), `unsharp`, vinheta, música de fundo com ducking e, num pós-processo, cold open (pico de energia nos 1-3s iniciais com texto grande + boom/whoosh) e loop no fim (`xfade` para o primeiro quadro). |
 | `modules/sfx.py` | Biblioteca local de SFX: usa arquivos CC0 em `assets/sfx/<tipo>/` quando existem; senão sintetiza whoosh, boom, ding, pop e riser com numpy (sem download, sem direitos autorais). Monta a trilha de SFX do corte. |
+| `modules/gpu_lifecycle.py` | **Ciclo de vida da GPU.** `gpu_stage(nome, release=[...])` delimita cada etapa que usa a placa: mede tempo e VRAM e, ao sair (com ou sem erro), descarrega o modelo da etapa (Whisper, Ollama com `keep_alive: 0`, Demucs, XTTS) e limpa o cache do PyTorch. Ao fim de todo job pesado o Celery chama `release_all()`. |
 | `modules/hardsubs.py` | Heurística sem OCR para detectar legenda já queimada no vídeo. |
 | `modules/scraper.py` | ViceScrap: busca e importação com yt-dlp. O Instagram usa os cookies da sessão salva. |
 | `modules/repost.py` | ViceRepost: 9:16 com fundo desfocado, legenda traduzida e crédito. As regras ficam em `/config/repost_rules.json`. |
@@ -257,7 +258,7 @@ Base: `http://127.0.0.1:8000`. Pelo frontend, o caminho é `/api/worker/*` (um p
 
 | Método | Rota | Uso |
 |---|---|---|
-| GET | `/health` | Healthcheck público: `status` (`ok`/`degraded`), `role`, `redis` e `queues` (jobs esperando nas filas `control` e `gpu`) |
+| GET | `/health` | Healthcheck público: `status` (`ok`/`degraded`), `role`, `redis`, `queues` (jobs esperando nas filas `control` e `gpu`) e `telemetry`: VRAM em uso (publicada pelo worker Celery no Redis, já que a API não enxerga a GPU), disco livre da pasta de jobs, tempo médio dos últimos 50 cortes e tempo médio de cada etapa da GPU (`telemetry.py`) |
 | POST | `/jobs/auto_clipper` | Cortes virais |
 | POST | `/jobs/faceless_generator` | Vídeo faceless |
 | POST | `/jobs/dubbing_translator` | Dublagem |
@@ -315,7 +316,7 @@ O servidor `services/mcp/vicescale_mcp.py` (FastMCP via stdio) fica registrado e
 
 `status_servicos`, `listar_projetos`, `listar_cortes`, `gerar_cortes`, `multiplicar_corte`, `gerar_video_faceless`, `agendar_cortes`, `publicar_agora`, `listar_publicacoes`, `buscar_videos_em_alta`, `importar_para_broll`, `repostar`, `montar_pack_broll`, `baixar_para_pc`.
 
-As chaves vêm de `apps/web/.env.local` e `.env`. A instalação está em [`services/mcp/README.md`](./services/mcp/README.md). O `.mcp.json` usa caminhos absolutos da máquina original (`C:\ViceScale\mcp-venv` e `H:\Meu Drive\...`), então ajuste se clonar em outro lugar.
+As chaves vêm de `apps/web/.env.local` e `.env`. A instalação está em [`services/mcp/README.md`](./services/mcp/README.md). O `.mcp.json` usa por padrão os caminhos da instalação original; em outra máquina defina as variáveis de ambiente `VICESCALE_ROOT` (pasta do projeto) e `VICESCALE_MCP_PYTHON` (Python com o pacote `mcp`).
 
 ---
 
@@ -426,6 +427,9 @@ Veja [`.env.example`](./.env.example). As principais:
 - **Palavras-chave pelo Ollama com fallback heurístico:** se a IA falhar ou demorar, números, valores, palavras de choque e exclamações viram ênfase do mesmo jeito. O corte nunca falha por causa disso.
 - **Copyright pelos stems, sem fingerprint:** a mesma separação Demucs que já roda para o ducking diz quanto do áudio é música. Não depende de banco de músicas e pega qualquer trilha, não só as conhecidas. Remover bateria/baixo e baixar o "other" tira a melodia reconhecível pelo Content ID sem perder a voz. O bloqueio fica em `retention_map` (funciona sem migration) e é espelhado em colunas quando a migration estiver aplicada.
 - **Download parcial no Auto-Clipper:** para escolher os cortes só é preciso o áudio. Baixar o vídeo de 1 h inteiro para usar 5 trechos de 60 s era o passo mais lento do job.
+- **`zoompan` fica.** Medido no FFmpeg 6.1 (1080x1920, 30 fps, 20 s, mesma expressão de zoom + shake): `zoompan` com `d=1` custou ~1,1 s de filtro; o equivalente `scale=eval=frame` + `crop` custou ~3,4 s (redimensiona o quadro inteiro antes de cortar). Trocar deixaria o render mais lento.
+- **Demucs continua com 4 stems.** O `htdemucs` calcula as quatro fontes de qualquer jeito (`--two-stems` só soma as outras três depois), e o `music_risk` usa bateria, baixo e "other" separados. O que mudou: os pesos saem da VRAM logo após a separação.
+- **Sem espelho fora do Google Drive.** `rebuild-worker.ps1` e `iniciar-frontend.ps1` detectam se o repositório está no Drive; num disco local rodam direto da pasta (sem `robocopy`). Os `docker-compose*.yml` aceitam `VICESCALE_WORKER_DIR` e `VICESCALE_DATA` (padrão: `C:/ViceScale/...`).
 - **No Windows, use `127.0.0.1` em vez de `localhost`** (problema de IPv6 do Docker Desktop).
 
 ---
@@ -457,7 +461,7 @@ Veja [`.env.example`](./.env.example). As principais:
 **Pendências conhecidas:**
 - **Banco aberto para a chave pública.** As policies de RLS são "allow all" para `anon` (`20260102000000_rls_policies.sql`) e a `dispatch-job` não exige login. Quem tiver a chave publicável (ela está no `.env.local.example` e em qualquer navegador que abra o painel) lê, altera e apaga tudo, e enfileira jobs no PC. A correção é ligar o Supabase Auth (login no painel) e restringir as policies a `authenticated`.
 - Rotacionar a `service_role key` e o Personal Access Token do Supabase. Os dois foram expostos em chat durante o setup.
-- O `.mcp.json` usa caminhos absolutos da máquina original (`C:\ViceScale\mcp-venv` e `H:\Meu Drive\...`).
+- A imagem do worker continua com ~14 GB: quase tudo é PyTorch + bibliotecas CUDA (exigidos por XTTS-v2 e Demucs) mais um segundo conjunto CUDA 12 para o faster-whisper. Fixar o torch numa versão cu12 eliminaria a duplicata, mas precisa ser validado num build real na máquina com GPU.
 - Depois de atualizar o código, publicar de novo as Edge Functions (`publicar-supabase.ps1`) e reiniciar o worker (`rebuild-worker.ps1`).
 
 ---
@@ -479,6 +483,7 @@ cd services/media-worker && pytest -q
 | `tests/test_api.py` | Autenticação de todas as rotas (segredo ausente, errado, não configurado), limites dos jobs, upload em streaming, path traversal, recebimento de masters |
 | `tests/test_webhook_client.py` | Novas tentativas do callback de progresso (rede, 5xx, 4xx) |
 | `tests/test_publisher.py` | Backoff de publicação, erros permanentes, reivindicação de posts sem duplicar, bloqueio por copyright, reaper de jobs travados |
+| `tests/test_gpu_and_telemetry.py` | Liberação de modelos por etapa (inclusive quando a etapa falha), telemetria no Redis e no `/health` |
 | `tests/test_pipeline_helpers.py` | Janelas de corte (clamp, snap em fim de frase), remapeamento da legenda após cortar silêncios, os 5 templates `.ass`, roteamento das filas `control`/`gpu` e o beat |
 | `services/autoscaler/test_autoscaler.py` | Decisões de ligar/desligar a GPU (`python test_autoscaler.py`) |
 

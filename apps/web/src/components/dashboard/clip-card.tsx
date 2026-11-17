@@ -1,5 +1,7 @@
 "use client";
 
+import { memo } from "react";
+
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
@@ -8,7 +10,9 @@ import { CLIP_STATUS_LABELS, type ViralClip } from "@/types/database";
 import { cn, formatDuration, viralScoreColor } from "@/lib/utils";
 import { Flame, Loader2 } from "lucide-react";
 
-export function ClipCard({ clip, onClick }: { clip: ViralClip; onClick?: () => void }) {
+/** Memoizado: o hook de Realtime preserva a referência dos clips que não mudaram,
+ * então um tique de progresso re-renderiza só o card daquele clip. */
+export const ClipCard = memo(function ClipCard({ clip, onClick }: { clip: ViralClip; onClick?: () => void }) {
   const isActive = clip.status !== "completed" && clip.status !== "failed";
   const durationLabel =
     clip.start_time !== null && clip.end_time !== null ? formatDuration(clip.end_time - clip.start_time) : null;
@@ -69,4 +73,4 @@ export function ClipCard({ clip, onClick }: { clip: ViralClip; onClick?: () => v
       </CardContent>
     </Card>
   );
-}
+});

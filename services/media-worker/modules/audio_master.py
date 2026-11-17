@@ -171,9 +171,22 @@ def _separate_all(audio: np.ndarray) -> dict[str, np.ndarray]:
             sources = apply_model(_model, ((wav - mean) / std)[None], device="cpu", split=True, overlap=0.1, progress=False)[0]
     sources = sources.cpu()
     if device == "cuda":
+        # Os pesos (~320 MB) não ficam na VRAM: o NVENC e a IA local vêm logo depois.
+        _model.to("cpu")
         torch.cuda.empty_cache()
     sources = sources * std + mean
     return {name: sources[i].numpy() for i, name in enumerate(_model.sources)}
+
+
+def release_gpu() -> None:
+    """Tira o Demucs da GPU (o modelo continua em RAM e volta sozinho quando preciso)."""
+    if _model is None:
+        return
+    import torch
+
+    _model.to("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _rms_series(audio: np.ndarray, step_s: float = 0.25) -> list[tuple[float, float]]:
