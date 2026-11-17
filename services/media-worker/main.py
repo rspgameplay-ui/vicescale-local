@@ -6,6 +6,7 @@ pesado de vídeo (download, transcrição, IA, voz, legendas, render).
 """
 from typing import Literal
 
+import hmac
 import os
 import re
 import uuid
@@ -16,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from celery_app import WORKER_ROLE, celery_app
 from config import settings
+import telemetry
 import publisher_tasks  # noqa: F401 - garante registro da task de publicação
 
 # Na stack de controle (Oracle/arm64) o tasks.py não é importado: ele puxa
@@ -29,7 +31,13 @@ app = FastAPI(title="ViceScale Media Worker", version="0.1.0")
 
 
 def _check_secret(x_worker_secret: str | None):
-    if settings.worker_webhook_secret and x_worker_secret != settings.worker_webhook_secret:
+    """Todas as rotas (menos /health) exigem o segredo compartilhado com as Edge Functions
+    e o proxy do painel. Sem segredo configurado a API recusa tudo: ela fica exposta à
+    internet pelo túnel, então "sem senha" nunca é um modo válido."""
+    expected = settings.worker_webhook_secret
+    if not expected:
+        raise HTTPException(status_code=503, detail="WORKER_WEBHOOK_SECRET não está configurado no worker")
+    if not x_worker_secret or not hmac.compare_digest(x_worker_secret.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -92,9 +100,33 @@ class ScheduledPostJob(BaseModel):
     hashtags: list[str] = []
 
 
+def _queue_depths() -> dict[str, int] | None:
+    """Jobs esperando em cada fila do Celery (listas do Redis). None = Redis fora do ar."""
+    import redis
+
+    try:
+        client = redis.Redis.from_url(settings.celery_broker_url, socket_connect_timeout=1, socket_timeout=1)
+        try:
+            return {name: int(client.llen(name)) for name in ("control", "gpu")}
+        finally:
+            client.close()
+    except (redis.RedisError, OSError, ValueError):
+        return None
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "ollama_base_url": settings.ollama_base_url}
+    """Público (sem segredo): só diz se a API e a fila estão de pé, sem dados sensíveis."""
+    queues = _queue_depths()
+    return {
+        "status": "ok" if queues is not None else "degraded",
+        "role": WORKER_ROLE,
+        "redis": queues is not None,
+        "queues": queues or {},
+        "ollama_base_url": settings.ollama_base_url,
+        # VRAM (publicada pelo worker Celery), disco livre da pasta de jobs e tempo médio por corte.
+        "telemetry": telemetry.snapshot(),
+    }
 
 
 @app.post("/jobs/auto_clipper")

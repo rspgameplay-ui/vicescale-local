@@ -18,9 +18,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="pt-BR" className={`dark ${montserrat.variable} ${anton.variable}`}>
       {/* Extensões (ex: Bitdefender) injetam atributos no body antes da hidratação. */}
       <body className="bg-background text-foreground antialiased" suppressHydrationWarning>
-        <div className="flex min-h-screen bg-pink-glow">
+        <div className="flex min-h-screen flex-col bg-pink-glow lg:flex-row">
           <Sidebar />
-          <main className="flex-1 overflow-y-auto">{children}</main>
+          <main className="min-w-0 flex-1 lg:overflow-y-auto">{children}</main>
         </div>
         <Toaster theme="dark" position="top-right" richColors />
       </body>

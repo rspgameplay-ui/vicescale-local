@@ -42,7 +42,6 @@ def main() -> None:
             continue
         words = row["transcript_word_json"]
         duration = float(row.get("duration") or words[-1]["end_ms"] / 1000)
-        full = " ".join(w["word"] for w in words)
         print(f"\n=== {vid} | {row.get('title')} | {duration:.0f}s | {len(words)} palavras", flush=True)
         chosen = viral_brain.select_topic_windows(words, duration, n)
         cands = [c for c, _, _ in chosen]

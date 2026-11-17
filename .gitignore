@@ -36,3 +36,7 @@ Thumbs.db
 # Build/cache
 *.tsbuildinfo
 *.log
+
+# Caches de ferramentas
+.ruff_cache/
+.pytest_cache/

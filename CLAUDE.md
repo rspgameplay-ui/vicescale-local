@@ -113,3 +113,8 @@ Leia o [README.md](./README.md) inteiro antes de qualquer tarefa: ele documenta 
   `{{resolve:secretsmanager:secret-id:SecretString:json-key}}` with
   `asm-exec` so the secret resolves at runtime without entering context.
 <!-- END AWS Agent Toolkit rules -->
+
+## Antes de concluir uma mudança
+- Worker: `cd services/media-worker && pytest -q` e `ruff check .` na raiz (dependências em `services/media-worker/requirements-ci.txt`).
+- Painel: `cd apps/web && npm run typecheck && npm run lint && npm run build` (o build de produção falha com erro de lint).
+- Edge Functions: `deno check supabase/functions/*/index.ts`.

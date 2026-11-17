@@ -372,7 +372,6 @@ def analyze_scene(
     presence = len(face_boxes) / n
     median_face_w = float(np.median([b[2] for b in face_boxes])) if face_boxes else 0.0
     jitter = float(np.std([b[0] + b[2] / 2 for b in face_boxes])) if len(face_boxes) > 2 else 1.0
-    screenish = float(np.median(edge_density)) if edge_density else 0.0
 
     is_webcam = presence >= WEBCAM_MIN_PRESENCE and median_face_w < WEBCAM_MAX_FACE_WIDTH and jitter < WEBCAM_MAX_JITTER
     if is_webcam:

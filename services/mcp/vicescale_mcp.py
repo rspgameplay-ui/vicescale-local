@@ -11,7 +11,6 @@ Worker local. Com ele você pede, em português, coisas como:
 
 Configuração: veja services/mcp/README.md.
 """
-import json
 import os
 import random
 from datetime import datetime, timedelta

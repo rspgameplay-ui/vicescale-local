@@ -180,8 +180,8 @@ function EditorPageContent() {
   ];
 
   return (
-    <div className="flex h-screen">
-      <div className="flex-1 overflow-y-auto scrollbar-thin p-8">
+    <div className="flex flex-col xl:h-screen xl:flex-row">
+      <div className="min-w-0 flex-1 p-4 scrollbar-thin sm:p-6 xl:overflow-y-auto xl:p-8">
         <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0">
             {projectId && (
@@ -197,7 +197,7 @@ function EditorPageContent() {
               Progresso em tempo real. Use ↑/↓ para navegar entre os clips.
             </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             {staleClips.length > 0 && (
               <Button variant="outline" size="sm" className="border-amber-500/40 text-amber-300" onClick={handleClearStale} disabled={!!busyAction}>
                 <Trash2 className="h-3.5 w-3.5" /> Limpar travados ({staleClips.length})
@@ -218,13 +218,13 @@ function EditorPageContent() {
         </div>
 
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
+          <div className="flex max-w-full gap-1 overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-950 p-1">
             {filters.map((f) => (
               <button
                 key={f.id}
                 onClick={() => setFilter(f.id)}
                 className={cn(
-                  "rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+                  "whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
                   filter === f.id ? "bg-pink-500/15 text-pink-300" : "text-zinc-500 hover:text-zinc-200"
                 )}
               >
@@ -296,7 +296,7 @@ function EditorPageContent() {
         )}
       </div>
 
-      <aside className="w-[380px] flex-shrink-0 overflow-y-auto scrollbar-thin border-l border-zinc-800 bg-zinc-950/60 p-6">
+      <aside className="w-full flex-shrink-0 border-t border-zinc-800 bg-zinc-950/60 p-4 scrollbar-thin sm:p-6 xl:w-[380px] xl:overflow-y-auto xl:border-l xl:border-t-0">
         <div className="flex flex-col items-center gap-4">
           <VerticalPlayer clip={selectedClip} />
 

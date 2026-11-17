@@ -10,7 +10,6 @@ de navegador (`user_data_dir`) para automatizar o upload de vídeo + título +
 hashtags no TikTok Studio, YouTube Studio (Shorts) e Instagram Reels.
 """
 import os
-import subprocess
 
 import cv2
 import numpy as np

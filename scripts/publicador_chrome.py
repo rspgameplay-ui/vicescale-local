@@ -25,7 +25,18 @@ from pathlib import Path
 
 import httpx
 
-ROOT = Path(r"H:\Meu Drive\script video gta 6")
+def _project_root() -> Path:
+    """Pasta do projeto (onde fica o .env): a variável VICESCALE_ROOT, depois o repositório
+    em que este script está e, por fim, o caminho da instalação original."""
+    candidates = [os.environ.get("VICESCALE_ROOT"), Path(__file__).resolve().parents[1],
+                  r"H:\Meu Drive\script video gta 6"]
+    for candidate in candidates:
+        if candidate and (Path(candidate) / ".env").is_file():
+            return Path(candidate)
+    raise SystemExit("Não achei o .env do ViceScale. Defina VICESCALE_ROOT com a pasta do projeto.")
+
+
+ROOT = _project_root()
 LOCK = Path(r"C:\ViceScale\publicador.lock")
 PROFILE = Path(r"C:\ViceScale\chrome_publicador")
 CHROME = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")

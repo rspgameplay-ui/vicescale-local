@@ -62,6 +62,20 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
+/** Comparação em tempo constante (compara os hashes, sem vazar onde os textos diferem). */
+async function secretsMatch(provided: string, expected: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(provided)),
+    crypto.subtle.digest("SHA-256", enc.encode(expected)),
+  ]);
+  const x = new Uint8Array(a);
+  const y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -71,8 +85,12 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
 
-  const providedSecret = req.headers.get("X-Worker-Secret") ?? "";
-  if (WORKER_WEBHOOK_SECRET && providedSecret !== WORKER_WEBHOOK_SECRET) {
+  // Esta função roda sem JWT (--no-verify-jwt) e grava com a service_role: o segredo
+  // é a única barreira. Sem segredo configurado, recusa tudo em vez de aceitar tudo.
+  if (!WORKER_WEBHOOK_SECRET || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return jsonResponse({ error: "Função não configurada (WORKER_WEBHOOK_SECRET/SUPABASE_* ausentes)" }, 500);
+  }
+  if (!(await secretsMatch(req.headers.get("X-Worker-Secret") ?? "", WORKER_WEBHOOK_SECRET))) {
     return jsonResponse({ error: "Unauthorized" }, 401);
   }
 
@@ -91,7 +109,10 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: `status inválido. Use um de: ${VALID_STATUSES.join(", ")}` }, 400);
   }
 
-  if (payload.progress_pct !== undefined && (payload.progress_pct < 0 || payload.progress_pct > 100)) {
+  if (
+    payload.progress_pct !== undefined &&
+    !(typeof payload.progress_pct === "number" && payload.progress_pct >= 0 && payload.progress_pct <= 100)
+  ) {
     return jsonResponse({ error: "progress_pct deve estar entre 0 e 100" }, 400);
   }
 
@@ -99,7 +120,7 @@ Deno.serve(async (req: Request) => {
 
   const updatePayload: Record<string, unknown> = {};
   if (payload.status !== undefined) updatePayload.status = payload.status;
-  if (payload.progress_pct !== undefined) updatePayload.progress_pct = payload.progress_pct;
+  if (payload.progress_pct !== undefined) updatePayload.progress_pct = Math.round(payload.progress_pct);
   if (payload.title !== undefined) updatePayload.title = payload.title;
   if (payload.description !== undefined) updatePayload.description = payload.description;
   if (payload.segments_json !== undefined) updatePayload.segments_json = payload.segments_json;

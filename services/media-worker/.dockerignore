@@ -1,5 +1,32 @@
+# Só código e dependências entram no contexto de build / na imagem.
 __pycache__/
 *.pyc
-browser_sessions/
+.pytest_cache/
+.ruff_cache/
 .venv/
 venv/
+tests/
+requirements-dev.txt
+requirements-ci.txt
+pytest.ini
+
+# Segredos e sessões logadas (equivalem a senhas)
+.env
+.env.*
+browser_sessions/
+
+# Mídia e temporários
+tmp/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.wav
+*.m4a
+*.mp3
+*.ass
+*.npz
+*.log
+# Assets opcionais do usuário entram por volume, não pela imagem
+assets/music/
+assets/luts/

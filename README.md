@@ -28,6 +28,7 @@ O nicho atual é **GTA 6** (cortes de trailers, reacts, notícias, gameplay), ma
 16. [Decisões técnicas e porquês](#16-decisões-técnicas-e-porquês)
 17. [Problemas comuns](#17-problemas-comuns)
 18. [Estado atual e próximos passos](#18-estado-atual-e-próximos-passos)
+19. [Testes e CI](#19-testes-e-ci)
 
 ---
 
@@ -48,7 +49,7 @@ O nicho atual é **GTA 6** (cortes de trailers, reacts, notícias, gameplay), ma
 | **Biblioteca B-Roll** | Upload por categoria (GTA 6, Subway Surfers, Minecraft, Satisfying, Other). Cada corte sorteia um vídeo e um trecho. |
 | **Publicações** | Agenda em lote (N por dia numa janela de horário), mostra um calendário e publica via Playwright (navegador logado) ou monta um **Pacote da semana** para programar à mão no YouTube Studio (modo atual: `AUTO_PUBLISH=0`). Aceita várias contas por rede. |
 | **Thumbnails** | Escolhe o frame de maior expressão facial (MediaPipe Face Mesh), realça e desenha o hook com Pillow. |
-| **Agendador automático** | Todo corte pronto entra sozinho na agenda do YouTube Shorts: 5 por dia entre 10h e 22h. |
+| **Agendador automático** | Todo corte pronto entra sozinho na agenda do YouTube Shorts: 12 por dia entre 8h e 22h. |
 | **MCP** | Dá para operar tudo pelo chat do Claude: "gera 5 cortes desse link", "agenda 3 por dia". |
 
 ---
@@ -98,7 +99,7 @@ O nicho atual é **GTA 6** (cortes de trailers, reacts, notícias, gameplay), ma
 ├── conectar-redes.ps1            # Login nas redes (salva sessão do navegador)
 ├── manutencao.ps1                # Limpa imagens/temp e compacta o disco do Docker
 ├── scripts/
-│   └── agendar_automatico.py     # Agendador 5/dia (rodado a partir de C:\ViceScale)
+│   └── agendar_automatico.py     # Agendador 12/dia (rodado a partir de C:\ViceScale)
 ├── apps/web/                     # Frontend Next.js 14 (App Router)
 │   └── src/
 │       ├── app/                  # Páginas (ver seção 10) + api/health + api/worker proxy
@@ -187,6 +188,7 @@ Exemplo: o usuário cola um link no Auto-Clipper.
 | `modules/audio_master.py` | Demucs (htdemucs) separa os 4 stems (voz, bateria, baixo, other) **uma vez por trecho**, com cache em `<job>/stems/*.npz` compartilhado por todas as intensidades e re-renders. A voz passa por cadeia de estúdio, o jogo recebe ducking por sidechain, e o loudness final fica em -14 LUFS com limiter em -1,5 dBTP. Os mesmos stems medem o **risco de copyright** (`music_risk`): energia de bateria+baixo + a parte sustentada/tonal do "other" × cobertura da batida no trecho, comparada com `COPYRIGHT_MUSIC_THRESHOLD`. Se for arriscado (limite padrão **0,05**, rígido de propósito; `COPYRIGHT_AUTOFIX=1`), o corte inteiro sai **só com a voz** (bateria, baixo e "other" removidos), e depois do render o MP4 final é conferido de novo (`audio_master.recheck_file`): se ainda houver música, o corte fica bloqueado; com `COPYRIGHT_MUSIC_BED=1` entra a primeira faixa de `assets/music/` com ducking. |
 | `modules/dynamic_editor.py` | **Edição dinâmica** (intensidade `clean` / `dynamic` / `insane`). Na linha do tempo final monta: jump cuts (pausas cortadas com `max_pause`/`pad` menores + micro-cortes de enquadramento a cada 2-4s, punch-in/out alternado, encaixados em início de palavra ou na batida detectada pelo librosa), ênfase nas palavras-chave do Ollama (zoom-punch, shake, flash via `eq`, palavra gigante colorida no `.ass`, emoji PNG via Pillow + Noto Color Emoji, SFX), Ken Burns contínuo, speed ramp nos trechos de ação sem fala (`setpts` + `atempo`), color grade (curvas/`colorbalance`/`eq` ou LUT `.cube`), `unsharp`, vinheta, música de fundo com ducking e, num pós-processo, cold open (pico de energia nos 1-3s iniciais com texto grande + boom/whoosh) e loop no fim (`xfade` para o primeiro quadro). |
 | `modules/sfx.py` | Biblioteca local de SFX: usa arquivos CC0 em `assets/sfx/<tipo>/` quando existem; senão sintetiza whoosh, boom, ding, pop e riser com numpy (sem download, sem direitos autorais). Monta a trilha de SFX do corte. |
+| `modules/gpu_lifecycle.py` | **Ciclo de vida da GPU.** `gpu_stage(nome, release=[...])` delimita cada etapa que usa a placa: mede tempo e VRAM e, ao sair (com ou sem erro), descarrega o modelo da etapa (Whisper, Ollama com `keep_alive: 0`, Demucs, XTTS) e limpa o cache do PyTorch. Ao fim de todo job pesado o Celery chama `release_all()`. |
 | `modules/hardsubs.py` | Heurística sem OCR para detectar legenda já queimada no vídeo. |
 | `modules/scraper.py` | ViceScrap: busca e importação com yt-dlp. O Instagram usa os cookies da sessão salva. |
 | `modules/repost.py` | ViceRepost: 9:16 com fundo desfocado, legenda traduzida e crédito. As regras ficam em `/config/repost_rules.json`. |
@@ -244,15 +246,19 @@ Migrations em `supabase/migrations/` (aplicadas no projeto da nuvem):
 
 Secrets necessários: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `WORKER_WEBHOOK_SECRET` e `MEDIA_WORKER_URL` (a URL do ngrok).
 
+- `dispatch-job` valida o payload inteiro antes de gravar (UUIDs, limites, `source_url` só `http(s)://` ou `upload://`) e chama o worker com timeout de 20s. Se o worker estiver inacessível, o clip já sai como `failed` com o motivo, em vez de ficar `queued` para sempre.
+- `worker-webhook` recusa tudo (500) se o `WORKER_WEBHOOK_SECRET` não estiver configurado nos secrets e compara o segredo em tempo constante.
+- O worker reenvia o callback com espera crescente (5 tentativas para `completed`/`failed`, 2 para progresso), para o estado final de um corte não se perder numa oscilação de rede.
+
 ---
 
 ## 8. API do Media Worker
 
-Base: `http://127.0.0.1:8000`. Pelo frontend, o caminho é `/api/worker/*` (um proxy em `app/api/worker/[...path]/route.ts`). As rotas protegidas exigem o header `x-worker-secret`.
+Base: `http://127.0.0.1:8000`. Pelo frontend, o caminho é `/api/worker/*` (um proxy em `app/api/worker/[...path]/route.ts`). Todas as rotas, menos `/health`, exigem o header `x-worker-secret` (comparado em tempo constante). **Sem `WORKER_WEBHOOK_SECRET` configurado o worker responde 503 a tudo**: como a API fica exposta pelo túnel, não existe modo "sem senha".
 
 | Método | Rota | Uso |
 |---|---|---|
-| GET | `/health` | Healthcheck |
+| GET | `/health` | Healthcheck público: `status` (`ok`/`degraded`), `role`, `redis`, `queues` (jobs esperando nas filas `control` e `gpu`) e `telemetry`: VRAM em uso (publicada pelo worker Celery no Redis, já que a API não enxerga a GPU), disco livre da pasta de jobs, tempo médio dos últimos 50 cortes e tempo médio de cada etapa da GPU (`telemetry.py`) |
 | POST | `/jobs/auto_clipper` | Cortes virais |
 | POST | `/jobs/faceless_generator` | Vídeo faceless |
 | POST | `/jobs/dubbing_translator` | Dublagem |
@@ -274,10 +280,12 @@ Base: `http://127.0.0.1:8000`. Pelo frontend, o caminho é `/api/worker/*` (um p
 |---|---|---|
 | `dispatch_due_posts` | Celery beat (`celery_app.py`) | 60s |
 | `cleanup_temp_files` (temporários com mais de 24h) | Celery beat | 1h |
+| `reap_stale_jobs` (corte parado há mais de 4h num estado intermediário, ou post preso em `publishing` há mais de 2h, vira `failed`) | Celery beat | 15 min |
+| `cleanup_published_clips` (MP4 publicado há mais de 7 dias sai do Storage) | Celery beat | 6h |
 | `run_repost_rules` | Celery beat | 2h |
-| Agendador 5/dia (YouTube Shorts, 10h–22h, ±7 min de variação, no mínimo 1h entre posts) | `scripts/agendar_automatico.py`, aberto pelo `ViceScale.ps1` | 2 min |
+| Agendador 12/dia (YouTube Shorts, 8h–22h, ±7 min de variação, no mínimo 45 min entre posts) | `scripts/agendar_automatico.py`, aberto pelo `ViceScale.ps1` | 2 min |
 
-O agendador lê o `.env` em `H:\Meu Drive\script video gta 6`, que está fixo no código. Se o projeto mudar de lugar, ajuste a constante `ROOT`.
+O agendador (e os outros scripts de `scripts/`) acha o `.env` nesta ordem: a variável de ambiente `VICESCALE_ROOT`, a pasta do repositório em que o script está e, por último, o caminho da instalação original (`H:\Meu Drive\script video gta 6`). Em outra máquina, basta rodar o script de dentro do repositório ou definir `VICESCALE_ROOT`.
 
 ---
 
@@ -365,7 +373,7 @@ Na primeira execução o worker baixa os modelos do Whisper (`medium`) e do XTTS
 1. Dois cliques em **`Abrir ViceScale.bat`**. Ele sobe o Docker, os containers, o ngrok (domínio fixo), o frontend e o agendador, e abre o `localhost:3000`. Com o **modo sem cliques** instalado (`instalar-sem-cliques.ps1`) nada disso é preciso: ao ligar o notebook tudo sobe sozinho e basta abrir o atalho **ViceScale**. Para processar na GPU da AWS em vez da RTX local, veja [docs/DEPLOY-NUVEM.md](docs/DEPLOY-NUVEM.md).
 2. **Auto-Clipper:** cole o link, escolha o modo e o template e clique em *Gerar Cortes Virais*.
 3. Acompanhe no **Editor**, ajuste o que precisar e re-renderize.
-4. Os cortes prontos entram sozinhos na agenda (5 por dia). Em **Publicações**, gere o *Pacote da semana* e programe no YouTube Studio, ou ligue `AUTO_PUBLISH=1` para postar pelo navegador.
+4. Os cortes prontos entram sozinhos na agenda (12 por dia). Em **Publicações**, gere o *Pacote da semana* e programe no YouTube Studio, ou ligue `AUTO_PUBLISH=1` para postar pelo navegador.
 5. Depois de mexer no Python, rode `rebuild-worker.ps1`. Uma vez por semana, ou se o C: encher, rode `manutencao.ps1`.
 
 ---
@@ -392,7 +400,7 @@ Veja [`.env.example`](./.env.example). As principais:
 | Variável | Padrão | Nota |
 |---|---|---|
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | — | Projeto da nuvem. **Nunca commitar.** |
-| `WORKER_WEBHOOK_SECRET` | — | O mesmo valor no `.env` e nos secrets das Edge Functions |
+| `WORKER_WEBHOOK_SECRET` | — | **Obrigatória.** O mesmo valor no `.env`, em `apps/web/.env.local` e nos secrets das Edge Functions |
 | `OLLAMA_MODEL` | `qwen2.5:3b` | O `llama3.1` (8B) foi morto por OOM nesta máquina |
 | `WHISPER_MODEL_SIZE` | `small` | 2–3x mais rápido que `medium`; precisão suficiente para legendas PT-BR |
 | `WHISPER_DEVICE` / `WHISPER_COMPUTE_TYPE` | `auto` / `int8` | |
@@ -419,6 +427,9 @@ Veja [`.env.example`](./.env.example). As principais:
 - **Palavras-chave pelo Ollama com fallback heurístico:** se a IA falhar ou demorar, números, valores, palavras de choque e exclamações viram ênfase do mesmo jeito. O corte nunca falha por causa disso.
 - **Copyright pelos stems, sem fingerprint:** a mesma separação Demucs que já roda para o ducking diz quanto do áudio é música. Não depende de banco de músicas e pega qualquer trilha, não só as conhecidas. Remover bateria/baixo e baixar o "other" tira a melodia reconhecível pelo Content ID sem perder a voz. O bloqueio fica em `retention_map` (funciona sem migration) e é espelhado em colunas quando a migration estiver aplicada.
 - **Download parcial no Auto-Clipper:** para escolher os cortes só é preciso o áudio. Baixar o vídeo de 1 h inteiro para usar 5 trechos de 60 s era o passo mais lento do job.
+- **`zoompan` fica.** Medido no FFmpeg 6.1 (1080x1920, 30 fps, 20 s, mesma expressão de zoom + shake): `zoompan` com `d=1` custou ~1,1 s de filtro; o equivalente `scale=eval=frame` + `crop` custou ~3,4 s (redimensiona o quadro inteiro antes de cortar). Trocar deixaria o render mais lento.
+- **Demucs continua com 4 stems.** O `htdemucs` calcula as quatro fontes de qualquer jeito (`--two-stems` só soma as outras três depois), e o `music_risk` usa bateria, baixo e "other" separados. O que mudou: os pesos saem da VRAM logo após a separação.
+- **Sem espelho fora do Google Drive.** `rebuild-worker.ps1` e `iniciar-frontend.ps1` detectam se o repositório está no Drive; num disco local rodam direto da pasta (sem `robocopy`). Os `docker-compose*.yml` aceitam `VICESCALE_WORKER_DIR` e `VICESCALE_DATA` (padrão: `C:/ViceScale/...`).
 - **No Windows, use `127.0.0.1` em vez de `localhost`** (problema de IPv6 do Docker Desktop).
 
 ---
@@ -445,9 +456,37 @@ Veja [`.env.example`](./.env.example). As principais:
 - Fases 1, 2 e 3 do `CLAUDE.md`: os 8 módulos, as Edge Functions e o frontend completo
 - Os extras: retenção, áudio master, hardsubs, ViceScrap, ViceRepost, multiplicador, contas múltiplas, MCP e agendador
 
-**Em uso:** nicho GTA 6, publicando no YouTube Shorts com 5 por dia. O TikTok está desativado por enquanto em `conectar-redes.ps1`. Há uma regra de repost ativa para `#GTAVI` (YouTube, mínimo de 50k views, 5 por dia).
+**Em uso:** nicho GTA 6, publicando no YouTube Shorts com 12 por dia. O TikTok está desativado por enquanto em `conectar-redes.ps1`. Há uma regra de repost ativa para `#GTAVI` (YouTube, mínimo de 50k views, 5 por dia).
 
 **Pendências conhecidas:**
+- **Banco aberto para a chave pública.** As policies de RLS são "allow all" para `anon` (`20260102000000_rls_policies.sql`) e a `dispatch-job` não exige login. Quem tiver a chave publicável (ela está no `.env.local.example` e em qualquer navegador que abra o painel) lê, altera e apaga tudo, e enfileira jobs no PC. A correção é ligar o Supabase Auth (login no painel) e restringir as policies a `authenticated`.
 - Rotacionar a `service_role key` e o Personal Access Token do Supabase. Os dois foram expostos em chat durante o setup.
-- O caminho `H:\Meu Drive\...` está fixo em `scripts/agendar_automatico.py` e `.mcp.json`.
-- `.env.example` ainda descreve um Supabase local, mas o uso real é na nuvem.
+- A imagem do worker continua com ~14 GB: quase tudo é PyTorch + bibliotecas CUDA (exigidos por XTTS-v2 e Demucs) mais um segundo conjunto CUDA 12 para o faster-whisper. Fixar o torch numa versão cu12 eliminaria a duplicata, mas precisa ser validado num build real na máquina com GPU.
+- Depois de atualizar o código, publicar de novo as Edge Functions (`publicar-supabase.ps1`) e reiniciar o worker (`rebuild-worker.ps1`).
+
+---
+
+## 19. Testes e CI
+
+O pipeline pesado (Whisper, XTTS, Demucs, FFmpeg) só roda de verdade na máquina com GPU, mas a lógica em volta dele tem testes unitários que rodam em segundos, sem GPU, sem modelos e sem rede:
+
+```bash
+pip install -r services/media-worker/requirements-ci.txt
+```
+
+```bash
+cd services/media-worker && pytest -q
+```
+
+| Arquivo | O que cobre |
+|---|---|
+| `tests/test_api.py` | Autenticação de todas as rotas (segredo ausente, errado, não configurado), limites dos jobs, upload em streaming, path traversal, recebimento de masters |
+| `tests/test_webhook_client.py` | Novas tentativas do callback de progresso (rede, 5xx, 4xx) |
+| `tests/test_publisher.py` | Backoff de publicação, erros permanentes, reivindicação de posts sem duplicar, bloqueio por copyright, reaper de jobs travados |
+| `tests/test_gpu_and_telemetry.py` | Liberação de modelos por etapa (inclusive quando a etapa falha), telemetria no Redis e no `/health` |
+| `tests/test_pipeline_helpers.py` | Janelas de corte (clamp, snap em fim de frase), remapeamento da legenda após cortar silêncios, os 5 templates `.ass`, roteamento das filas `control`/`gpu` e o beat |
+| `services/autoscaler/test_autoscaler.py` | Decisões de ligar/desligar a GPU (`python test_autoscaler.py`) |
+
+`tests/conftest.py` troca `faster-whisper` e `mediapipe` por stubs e oferece a fixture `fake_supabase` (um query builder em memória que registra cada chamada).
+
+O GitHub Actions (`.github/workflows/ci.yml`) roda em todo push na `main` e em todo pull request: `ruff check .` (configurado em `ruff.toml`), os testes acima, `tsc`/ESLint/`next build` do painel e `deno check` das duas Edge Functions.

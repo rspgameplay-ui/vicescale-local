@@ -124,7 +124,7 @@ function AutoClipperStudio() {
   };
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6 p-8">
+    <div className="mx-auto max-w-3xl space-y-6 p-4 sm:p-6 lg:p-8">
       <div>
         <h1 className="flex items-center gap-2 text-2xl font-bold tracking-tight">
           {mode === "dubbing" ? <Languages className="h-6 w-6 text-pink-500" /> : <Scissors className="h-6 w-6 text-pink-500" />}

@@ -56,20 +56,20 @@ services:
     volumes:
       # Código montado da cópia local (rebuild-worker.ps1 sincroniza do Drive):
       # mudar Python = só reiniciar o container, sem rebuild da imagem de 16 GB.
-      - C:/ViceScale/build/media-worker:/app
+      - ${VICESCALE_WORKER_DIR:-C:/ViceScale/build/media-worker}:/app
       - worker_tmp:/tmp/vicescale
       # Pacote da semana é gerado pela API direto na pasta de downloads do PC.
-      - C:/ViceScale/downloads:/downloads
-      - C:/ViceScale/config:/config
+      - ${VICESCALE_DATA:-C:/ViceScale}/downloads:/downloads
+      - ${VICESCALE_DATA:-C:/ViceScale}/config:/config
       # Somente leitura: o /accounts lista as contas conectadas a partir destes arquivos.
-      - C:/ViceScale/browser_sessions:/app/browser_sessions:ro
+      - ${VICESCALE_DATA:-C:/ViceScale}/browser_sessions:/app/browser_sessions:ro
     command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 
   media-worker-celery:
     build:
       # Build a partir de cópia LOCAL (rebuild-worker.ps1 sincroniza antes): o Docker
       # lê o Google Drive (H:) muito devagar e às vezes com arquivos desatualizados.
-      context: C:/ViceScale/build/media-worker
+      context: ${VICESCALE_WORKER_DIR:-C:/ViceScale/build/media-worker}
       dockerfile: Dockerfile
     image: vicescale-media-worker:latest
     container_name: vicescale_media_worker_celery
@@ -99,17 +99,17 @@ services:
       - redis
       - ollama
     volumes:
-      - C:/ViceScale/build/media-worker:/app
+      - ${VICESCALE_WORKER_DIR:-C:/ViceScale/build/media-worker}:/app
       - worker_tmp:/tmp/vicescale
       # Sessões das redes sociais (login_social.py) — pasta LOCAL, fora do Drive.
-      - C:/ViceScale/browser_sessions:/app/browser_sessions
+      - ${VICESCALE_DATA:-C:/ViceScale}/browser_sessions:/app/browser_sessions
       # Pack de vídeos (B-Roll local) e downloads do ViceScrap: ficam no seu PC.
-      - C:/ViceScale/broll_pack:/broll_pack
-      - C:/ViceScale/downloads:/downloads
+      - ${VICESCALE_DATA:-C:/ViceScale}/broll_pack:/broll_pack
+      - ${VICESCALE_DATA:-C:/ViceScale}/downloads:/downloads
       # Master em qualidade cheia de cada corte: o publicador (Windows) envia este ao YouTube.
-      - C:/ViceScale/renders:/renders
+      - ${VICESCALE_DATA:-C:/ViceScale}/renders:/renders
       # Regras do repost automático.
-      - C:/ViceScale/config:/config
+      - ${VICESCALE_DATA:-C:/ViceScale}/config:/config
       # Whisper/XTTS baixados uma vez só (sem isso, todo recreate rebaixa ~3,5GB).
       - model_cache:/root/.cache
       - tts_models:/root/.local/share/tts
