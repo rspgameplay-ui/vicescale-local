@@ -316,7 +316,7 @@ O servidor `services/mcp/vicescale_mcp.py` (FastMCP via stdio) fica registrado e
 
 `status_servicos`, `listar_projetos`, `listar_cortes`, `gerar_cortes`, `multiplicar_corte`, `gerar_video_faceless`, `agendar_cortes`, `publicar_agora`, `listar_publicacoes`, `buscar_videos_em_alta`, `importar_para_broll`, `repostar`, `montar_pack_broll`, `baixar_para_pc`.
 
-As chaves vêm de `apps/web/.env.local` e `.env`. A instalação está em [`services/mcp/README.md`](./services/mcp/README.md). O `.mcp.json` usa por padrão os caminhos da instalação original; em outra máquina defina as variáveis de ambiente `VICESCALE_ROOT` (pasta do projeto) e `VICESCALE_MCP_PYTHON` (Python com o pacote `mcp`).
+As chaves vêm de `apps/web/.env.local` e `.env`. A instalação está em [`services/mcp/README.md`](./services/mcp/README.md). O `.mcp.json` usa caminhos absolutos da máquina original (`C:\ViceScale\mcp-venv` e `H:\Meu Drive\...`), então ajuste se clonar em outro lugar.
 
 ---
 
