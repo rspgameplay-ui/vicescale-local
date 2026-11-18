@@ -130,6 +130,27 @@ TEMPLATES: dict[str, dict] = {
         "emphasis_color": "#FF14A6",   # palavra-chave gigante (edição dinâmica)
         "intensity": "clean",
     },
+    "gta_hype": {
+        # Fast-track de lançamento (motion-video-builder): blocos de 2 palavras,
+        # 80 px, stroke preto de 4 px e palavra ativa em Amarelo Vibrante.
+        "label": "GTA Hype (fast-track)",
+        "font": "Anton",
+        "font_size": 80,
+        "outline": 4,
+        "shadow": 2,
+        "base_color": "#FFFFFF",
+        "highlight_color": "#FFD60A",
+        "words_per_chunk": 2,
+        "position": "lower_safe",
+        "position_fixed": True,
+        "uppercase": True,
+        "hook_banner": True,
+        "hook_bg": "#00E65B",
+        "progress_bar": True,
+        "progress_color": "#00E65B",
+        "emphasis_color": "#00E65B",
+        "intensity": "fasttrack",
+    },
 }
 
 DEFAULT_TEMPLATE_ID = "hormozi_pink"
@@ -154,6 +175,9 @@ def resolve_template(style: dict | None) -> dict:
     if style.get("position") in VALID_POSITIONS:
         template["position"] = style["position"]
         template["position_explicit"] = True
+    elif template.get("position_fixed"):
+        # Estilo com posição própria (gta_hype: y=68%): a posição automática não sobrescreve.
+        template["position_explicit"] = True
     # Intensidade da edição dinâmica (clean/dynamic/insane) escolhida no Auto-Clipper/Editor.
     if style.get("intensity") in VALID_INTENSITIES:
         template["intensity"] = style["intensity"]
@@ -164,10 +188,10 @@ def resolve_template(style: dict | None) -> dict:
     return template
 
 
-VALID_INTENSITIES = ("clean", "dynamic", "insane")
+VALID_INTENSITIES = ("clean", "dynamic", "insane", "fasttrack")
 
 
-VALID_POSITIONS = ("top", "center", "bottom_third")
+VALID_POSITIONS = ("top", "center", "bottom_third", "lower_safe")
 
 
 def hex_to_ass(hex_color: str, alpha: str = "00") -> str:
@@ -250,6 +274,9 @@ def generate_ass_subtitles(
         alignment, margin_v = 2, 590
     elif position == "top":
         alignment, margin_v = 8, 260
+    elif position == "lower_safe":
+        # Centro-inferior seguro: centro da linha em y=68% (1306 px), acima dos botões.
+        alignment, margin_v = 2, 1920 - 1306 - template["font_size"] // 2
     elif position == "below_window":
         # Dark Tech: faixa logo abaixo da janela 960x960 (y 1500), longe dos botões do Shorts.
         alignment, margin_v = 8, 1545
@@ -268,7 +295,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{template["font"]},{template["font_size"]},{base},&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,7,3,{alignment},60,60,{margin_v},1
+Style: Default,{template["font"]},{template["font_size"]},{base},&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,{template.get("outline", 7)},{template.get("shadow", 3)},{alignment},60,60,{margin_v},1
 Style: Credit,{template["font"]},30,&H40FFFFFF,&H000000FF,&H80000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,7,36,36,36,1
 Style: Emph,{template["font"]},{int(template["font_size"] * 1.65)},{hex_to_ass(template.get("emphasis_color", template["highlight_color"]))},&H000000FF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,10,5,{alignment},40,40,{margin_v},1
 Style: Hook,{template["font"]},{96 if hook_big else 70},&H00FFFFFF,&H000000FF,{hex_to_ass(template["hook_bg"])},{hex_to_ass(template["hook_bg"])},1,0,0,0,100,100,0,0,3,18,0,{hook_alignment},80,80,{hook_margin},1

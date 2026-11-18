@@ -97,6 +97,16 @@ INTENSITIES["podcast"] = {
     "hook_zoom": 0.0, "hook_big": True, "transition_flash": 0.0,
     "grade": "soft", "sharpen": 0.4, "vignette": False, "music": False,
 }
+# Fast-track (lançamento/hype): troca visual a cada 2,0-2,5 s alternando
+# 100% e punch-in de 115%, gancho seco e loop do fim para o início.
+INTENSITIES["fasttrack"] = {
+    **INTENSITIES["dynamic"], "label": "Fast-track",
+    "max_pause": 0.35, "pad": 0.08,
+    "framing": True, "block": (2.0, 2.5), "zooms": (1.0, 1.15),
+    "kenburns": 0.0, "punch": 0.15, "flash": 0.0, "transition_flash": 0.0,
+    "ramps": 0, "cold_open": False, "loop": True,
+    "hook_zoom": 0.15, "hook_big": True,
+}
 DEFAULT_INTENSITY = "clean"   # sem cold open/ramp/flash: mantém a ordem e o contexto original da fala
 
 

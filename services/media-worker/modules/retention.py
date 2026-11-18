@@ -10,6 +10,9 @@ import re
 from dataclasses import dataclass, field
 
 MAX_PAUSE_S = 0.30      # respiros maiores que isso são removidos (sem amputar fim de palavra)
+PRE_PAD_S = 0.08        # Audio-Safe Cut: folga mínima antes da 1ª palavra do bloco
+POST_PAD_S = 0.12       # e depois da última (finais de vogal/sílabas átonas)
+MERGE_GAP_S = 0.35      # pausa real entre palavras abaixo disso nunca é cortada
 SPEECH_PAD_S = 0.12     # respiro antes/depois de cada fala (o micro-fade de 0,1s não come sílabas)
 FACE_MIN_S = 1.5        # menor tomada de rosto (menos que isso vira "piscada")
 HOOK_FACE_S = 2.5       # o hook (0-3s) abre no rosto: conexão imediata
@@ -192,14 +195,20 @@ def keep_intervals(
     if not ws:
         return [(0.0, span)]
     out: list[list[float]] = []
+    last_end = 0.0
     for w in ws:
-        s = max(0.0, w["start_ms"] / 1000 - start - SPEECH_PAD)
-        e = min(span, min(w["end_ms"], end * 1000) / 1000 - start + SPEECH_PAD)
+        ws_ = w["start_ms"] / 1000 - start
+        we_ = min(w["end_ms"], end * 1000) / 1000 - start
+        s = max(0.0, ws_ - max(SPEECH_PAD, PRE_PAD_S))
+        e = min(span, we_ + max(SPEECH_PAD, POST_PAD_S))
         if e <= s:
             continue
         gap = s - out[-1][1] if out else 0.0
+        word_gap = ws_ - last_end if out else 0.0
+        last_end = we_
         gap_ok = out and (
-            gap <= max_pause - 2 * SPEECH_PAD or _has_action(activity, out[-1][1], s)
+            word_gap < MERGE_GAP_S  # fusão: pausa curta entre falas fica contínua
+            or gap <= max_pause - 2 * SPEECH_PAD or _has_action(activity, out[-1][1], s)
             # risada/reação audível na pausa (acima do piso de ruído): não corta
             or (gap <= PROTECT_GAP_MAX_S and _audible_ratio(audible, out[-1][1], s) >= 0.5)
         )

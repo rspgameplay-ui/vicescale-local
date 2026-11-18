@@ -200,12 +200,20 @@ def _finish_chain(
     raw = end_time_s - start_time_s
     p = polish or Polish(keep=None, punch_amount=0, master_audio=False, fade_s=0)
     out = p.out_duration(raw)
-    sel = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in p.keep) if p.keep else None
+    sel = bool(p.keep)
 
+    # Cortes de fala: trim/atrim por trecho + PTS-STARTPTS + concat (sincronia
+    # exata, sem a deriva de select/aselect em trechos longos).
+    pre = ""
     v = [f"[{composed_label}]"]
-    steps: list[str] = []
     if sel:
-        steps.append(f"select='{sel}',setpts=N/FRAME_RATE/TB")
+        n = len(p.keep)
+        pre = f"[{composed_label}]split={n}" + "".join(f"[ks{i}]" for i in range(n)) + ";"
+        pre += "".join(f"[ks{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[kt{i}];"
+                       for i, (a, b) in enumerate(p.keep))
+        pre += "".join(f"[kt{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[kcut];"
+        v = ["[kcut]"]
+    steps: list[str] = []
     if p.dynamic is not None:
         from modules import dynamic_editor
 
@@ -222,21 +230,28 @@ def _finish_chain(
         steps.append(f"fade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2")
     elif p.fade_s > 0 and not p.dynamic.cfg["loop"]:   # com loop, o fim emenda no 1º quadro (sem preto)
         steps.append(f"fade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2")
-    video =(v[0] + ",".join(steps) + "[polished];") if steps else ""
-    tail_label = "polished" if steps else composed_label
+    video = pre + ((v[0] + ",".join(steps) + "[polished];") if steps else "")
+    tail_label = "polished" if steps else (v[0].strip("[]"))
 
     if p.audio_path:
         audio = f"[{p.audio_index}:a]anull[final_a]"
         return f"{video}{_video_tail(tail_label, ass_escaped, out, progress_color, p.dynamic)};{audio}", out
 
-    a = [f"atrim=start={start_time_s}:end={end_time_s}", "asetpts=PTS-STARTPTS"]
+    a_pre = f"[0:a]atrim=start={start_time_s}:end={end_time_s},asetpts=PTS-STARTPTS"
     if sel:
-        a += [f"aselect='{sel}'", "asetpts=N/SR/TB"]
+        n = len(p.keep)
+        a_pre += f",asplit={n}" + "".join(f"[as{i}]" for i in range(n)) + ";"
+        a_pre += "".join(f"[as{i}]atrim=start={a0:.3f}:end={b0:.3f},asetpts=PTS-STARTPTS[at{i}];"
+                         for i, (a0, b0) in enumerate(p.keep))
+        a_pre += "".join(f"[at{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[acut];[acut]"
+    else:
+        a_pre += ","
+    a: list[str] = []
     if p.master_audio:
         a.append(AUDIO_MASTER)
     if p.fade_s > 0:
         a += [f"afade=t=in:st=0:d={p.fade_s}", f"afade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2"]
-    audio = f"[0:a]{','.join(a)}[final_a]"
+    audio = f"{a_pre}{','.join(a) or 'anull'}[final_a]"
 
     return f"{video}{_video_tail(tail_label, ass_escaped, out, progress_color)};{audio}", out
 
