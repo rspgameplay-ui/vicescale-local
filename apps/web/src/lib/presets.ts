@@ -13,7 +13,7 @@ export type ViralPreset = {
   captionExample: string;
   template: TemplateId;
   position: SubtitlePosition;
-  intensity: Intensity; // edição dinâmica: clean | dynamic | insane
+  intensity: Intensity; // edição dinâmica: clean | dynamic | insane | fasttrack
   layout: LayoutMode;
   clipMode: "short" | "long";
   maxClips: number;
@@ -21,6 +21,36 @@ export type ViralPreset = {
 };
 
 export const VIRAL_PRESETS: ViralPreset[] = [
+  {
+    id: "gta-retencao",
+    name: "Engenharia de Retenção",
+    tagline: "As 5 camadas: pico do final como cold open, pausas ≤ 0,15s, split 40/60 com punch-in e loop perfeito.",
+    bestFor: "Streamer com webcam jogando GTA 6 (gameplay + facecam)",
+    hookExample: "ELE ACHOU QUE ERA FÁCIL FUGIR NO GTA 6...",
+    captionExample: "AQUI É DE VERDADE",
+    template: "gta_retencao",
+    position: "auto",
+    intensity: "retencao",
+    layout: "smart_face_crop",
+    clipMode: "short",
+    maxClips: 6,
+    bg: "linear-gradient(160deg,#3a2a00,#0a1a2e 60%,#000)",
+  },
+  {
+    id: "gta-hype-lancamento",
+    name: "Hype de Lançamento",
+    tagline: "Corte fast-track para o pico do lançamento: gancho em 1,5s, punch-in a cada 2s e loop.",
+    bestFor: "Reações e novidades no dia do lançamento de GTA 6",
+    hookExample: "O GTA SAIU E...",
+    captionExample: "ninguém viu isso",
+    template: "gta_hype",
+    position: "auto",
+    intensity: "fasttrack",
+    layout: "smart_face_crop",
+    clipMode: "short",
+    maxClips: 6,
+    bg: "linear-gradient(160deg,#0a3a1c,#1a0a2e 60%,#000)",
+  },
   {
     id: "gta-noticia",
     name: "Notícia Bombástica",

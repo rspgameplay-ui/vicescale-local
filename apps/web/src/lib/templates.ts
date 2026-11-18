@@ -1,6 +1,6 @@
 // Espelho visual dos templates do worker (services/media-worker/modules/subtitle_engine.py).
 // O id é o que vai em `subtitle_style.template`.
-export type TemplateId = "hormozi_pink" | "gta_vice_city" | "mrbeast_yellow" | "gta_green_money" | "minimal_clean";
+export type TemplateId = "hormozi_pink" | "gta_vice_city" | "mrbeast_yellow" | "gta_green_money" | "minimal_clean" | "gta_hype" | "gta_retencao";
 
 export type TemplatePreview = {
   id: TemplateId;
@@ -60,6 +60,28 @@ export const TEMPLATES: TemplatePreview[] = [
     font: "var(--font-montserrat), sans-serif",
   },
   {
+    id: "gta_hype",
+    label: "GTA Hype (fast-track)",
+    description: "2 palavras, amarelo na palavra ativa, contorno de 4px a 68% da altura; gancho em tarja verde.",
+    highlight: "#FFD60A",
+    hookBg: "#00E65B",
+    uppercase: true,
+    hookBanner: true,
+    progressBar: true,
+    font: "var(--font-anton), Impact, sans-serif",
+  },
+  {
+    id: "gta_retencao",
+    label: "GTA Retenção (5 camadas)",
+    description: "Split 40% facecam / 60% gameplay, 3 palavras em Anton na divisória, amarelo na palavra ativa e contorno forte.",
+    highlight: "#FFD60A",
+    hookBg: "#00E65B",
+    uppercase: true,
+    hookBanner: true,
+    progressBar: false,
+    font: "var(--font-anton), Impact, sans-serif",
+  },
+  {
     id: "minimal_clean",
     label: "Minimalista",
     description: "Legenda discreta em branco, sem gancho nem barra.",
@@ -104,7 +126,7 @@ export function buildSubtitleStyle(
 }
 
 // Intensidade da edição dinâmica (espelho de services/media-worker/modules/dynamic_editor.py).
-export type Intensity = "clean" | "dynamic" | "insane";
+export type Intensity = "clean" | "dynamic" | "insane" | "fasttrack" | "retencao";
 
 export const INTENSITIES: { id: Intensity; label: string; description: string; features: string[] }[] = [
   {
@@ -125,6 +147,18 @@ export const INTENSITIES: { id: Intensity; label: string; description: string; f
     description: "Estilo edit agressivo: shake, flashes, speed ramp e corte no beat.",
     features: ["Micro-cortes a cada 2-3s no beat", "Shake + flash em toda ênfase", "Speed ramp nas ações", "Vinheta + grade forte"],
   },
+  {
+    id: "fasttrack",
+    label: "Fast-track",
+    description: "Hype de lançamento: troca visual a cada 2-2,5s, punch-in de 115% e loop no final.",
+    features: ["100% ↔ 115% a cada 2-2,5s", "Pausas < 0,35s mantidas", "Folga -0,08s / +0,12s na fala", "Loop fim → gancho"],
+  },
+  {
+    id: "retencao",
+    label: "Retenção",
+    description: "As 5 camadas: cold open do pico do final, pausas ≤ 0,15s, split 40/60 com punch-in por região, legenda karaokê e loop.",
+    features: ["Cold open 1,5-2,5s do final + loop", "Pausas ≤ 0,15s, estímulo a cada 2-3s", "Punch-in 112-122% (rosto e jogo)", "Riser / sub-bass / pop"],
+  },
 ];
 
 // Intensidade padrão de cada template (igual ao worker).
@@ -134,11 +168,13 @@ export const TEMPLATE_INTENSITY: Record<TemplateId, Intensity> = {
   mrbeast_yellow: "insane",
   gta_green_money: "dynamic",
   minimal_clean: "clean",
+  gta_hype: "fasttrack",
+  gta_retencao: "retencao",
 };
 
 export function intensityFromStyle(style: Record<string, unknown> | null | undefined): Intensity {
   const i = style?.intensity;
-  if (i === "clean" || i === "dynamic" || i === "insane") return i;
+  if (i === "clean" || i === "dynamic" || i === "insane" || i === "fasttrack" || i === "retencao") return i;
   return TEMPLATE_INTENSITY[templateFromStyle(style)];
 }
 

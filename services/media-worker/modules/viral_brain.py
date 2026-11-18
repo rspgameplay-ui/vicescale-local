@@ -142,6 +142,8 @@ CLIP_MODES = {
 METADATA_RULES = f"""Regras dos METADADOS de cada corte:
 - "title": hook para redes sociais com 25 a {TITLE_MAX_CHARS} caracteres, que gere curiosidade ou mostre um benefício
   claro (ex.: "O detalhe do mapa de GTA 6 que ninguém viu"). NUNCA uma palavra solta ou genérica ("Rockstar", "GTA 6").
+- "hook_text": headline de 6 a 10 palavras (cabe em 2 linhas) com QUEBRA DE EXPECTATIVA: uma promessa que o corte
+  cumpre, nunca um título genérico (ex.: "ELE ACHOU QUE ERA FÁCIL FUGIR NO GTA 6..."). Só fatos do próprio trecho.
 - IDIOMA: "title", "description" e "hook_text" SEMPRE em português do Brasil, mesmo que o vídeo esteja em
   inglês ou outro idioma (traduza e adapte, sem deixar frases no idioma original).
 - "description": legenda pronta para YouTube Shorts / Reels / TikTok, em português: 1 a 2 frases resumindo

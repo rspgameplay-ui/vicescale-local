@@ -529,11 +529,43 @@ def _use_uploaded_file(source_url: str, out_dir: str) -> DownloadResult:
     return _build_from_uploaded(uploaded, file_id, out_dir)
 
 
+def _stream_info(path: str) -> tuple[str, int, int, float]:
+    """(codec, largura, altura, fps) do 1º stream de vídeo."""
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=codec_name,width,height,avg_frame_rate", "-of", "json", path],
+        capture_output=True, text=True,
+    )
+    try:
+        st = json.loads(r.stdout)["streams"][0]
+        num, _, den = str(st.get("avg_frame_rate", "0/1")).partition("/")
+        fps = float(num) / float(den or 1) if float(den or 1) else 0.0
+        return st.get("codec_name", ""), int(st.get("width", 0)), int(st.get("height", 0)), fps
+    except (ValueError, KeyError, IndexError, ZeroDivisionError):
+        return "", 0, 0, 0.0
+
+
+# Codecs que o FFmpeg do composer decodifica direto, sem custo relevante.
+_DIRECT_CODECS = {"h264", "hevc", "vp9", "av1"}
+
+
 def _build_from_uploaded(uploaded: str, file_id: str, out_dir: str) -> DownloadResult:
     video_path = os.path.join(out_dir, "source.mp4")
-    if _video_codec(uploaded) == "h264" and uploaded.lower().endswith(".mp4"):
+    codec, w, h, fps = _stream_info(uploaded)
+    light = codec in _DIRECT_CODECS and 0 < min(w, h) <= 1080 and 0 < fps <= 61
+    if codec == "h264" and uploaded.lower().endswith(".mp4"):
         if not os.path.exists(video_path):
             os.link(uploaded, video_path)  # mesmo volume: sem cópia, sem espaço extra
+    elif light:
+        # Skip de proxy: até 1080p/60fps não recodifica (o render final já
+        # recodifica uma vez); só troca o contêiner, copiando os streams.
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", uploaded, "-map", "0:v:0", "-map", "0:a:0?",
+             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", video_path],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            raise DownloadError(f"Não consegui preparar o vídeo enviado: {r.stderr[-1000:]}")
     else:
         r = subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", uploaded, "-c:v", "libx264", "-preset", "veryfast",

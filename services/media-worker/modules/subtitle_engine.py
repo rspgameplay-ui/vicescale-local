@@ -130,6 +130,53 @@ TEMPLATES: dict[str, dict] = {
         "emphasis_color": "#FF14A6",   # palavra-chave gigante (edição dinâmica)
         "intensity": "clean",
     },
+    "gta_hype": {
+        # Fast-track de lançamento (motion-video-builder): blocos de 2 palavras,
+        # 80 px, stroke preto de 4 px e palavra ativa em Amarelo Vibrante.
+        "label": "GTA Hype (fast-track)",
+        "font": "Anton",
+        "font_size": 80,
+        "outline": 4,
+        "shadow": 2,
+        "base_color": "#FFFFFF",
+        "highlight_color": "#FFD60A",
+        "words_per_chunk": 2,
+        "position": "lower_safe",
+        "position_fixed": True,
+        "uppercase": True,
+        "hook_banner": True,
+        "hook_bg": "#00E65B",
+        "progress_bar": True,
+        "progress_color": "#00E65B",
+        "emphasis_color": "#00E65B",
+        "intensity": "fasttrack",
+    },
+    "gta_retencao": {
+        # Engenharia de Retenção: split 40% facecam / 60% gameplay, legenda karaokê de
+        # 3 palavras em Anton CAIXA ALTA na linha divisória (safe zone central), palavra
+        # ativa em Amarelo Vibrante, contorno preto forte e headline de 2 linhas no cold open.
+        "label": "GTA Retenção (5 camadas)",
+        "font": "Anton",
+        "font_size": 88,
+        "outline": 6,
+        "shadow": 2,
+        "base_color": "#FFFFFF",
+        "highlight_color": "#FFD60A",
+        "words_per_chunk": 3,
+        "position": "split_line",
+        "position_fixed": True,
+        "uppercase": True,
+        "hook_banner": True,
+        "hook_two_lines": True,
+        "hook_bg": "#00E65B",
+        "progress_bar": False,
+        "progress_color": "#00E65B",
+        "emphasis_color": "#00E65B",
+        "intensity": "retencao",
+        "retention_split": True,
+        "split_ratio": 0.40,      # facecam 40% (topo) / gameplay 60% (base)
+        "split_border": 4,        # px de borda entre as duas regiões
+    },
 }
 
 DEFAULT_TEMPLATE_ID = "hormozi_pink"
@@ -154,6 +201,9 @@ def resolve_template(style: dict | None) -> dict:
     if style.get("position") in VALID_POSITIONS:
         template["position"] = style["position"]
         template["position_explicit"] = True
+    elif template.get("position_fixed"):
+        # Estilo com posição própria (gta_hype: y=68%): a posição automática não sobrescreve.
+        template["position_explicit"] = True
     # Intensidade da edição dinâmica (clean/dynamic/insane) escolhida no Auto-Clipper/Editor.
     if style.get("intensity") in VALID_INTENSITIES:
         template["intensity"] = style["intensity"]
@@ -164,10 +214,10 @@ def resolve_template(style: dict | None) -> dict:
     return template
 
 
-VALID_INTENSITIES = ("clean", "dynamic", "insane")
+VALID_INTENSITIES = ("clean", "dynamic", "insane", "fasttrack", "retencao")
 
 
-VALID_POSITIONS = ("top", "center", "bottom_third")
+VALID_POSITIONS = ("top", "center", "bottom_third", "lower_safe", "split_line")
 
 
 def hex_to_ass(hex_color: str, alpha: str = "00") -> str:
@@ -250,6 +300,13 @@ def generate_ass_subtitles(
         alignment, margin_v = 2, 590
     elif position == "top":
         alignment, margin_v = 8, 260
+    elif position == "lower_safe":
+        # Centro-inferior seguro: centro da linha em y=68% (1306 px), acima dos botões.
+        alignment, margin_v = 2, 1920 - 1306 - template["font_size"] // 2
+    elif position == "split_line":
+        # Linha divisória do split (facecam em cima, gameplay embaixo): o centro do texto
+        # fica em y = split_ratio * 1920 (768 px no 40/60), logo abaixo da zona de busca do app.
+        alignment, margin_v = 8, int(1920 * template.get("split_ratio", 0.40)) - int(template["font_size"] * 0.6)
     elif position == "below_window":
         # Dark Tech: faixa logo abaixo da janela 960x960 (y 1500), longe dos botões do Shorts.
         alignment, margin_v = 8, 1545
@@ -257,6 +314,8 @@ def generate_ass_subtitles(
         alignment, margin_v = 2, 380
     # Legenda no topo: o banner do gancho desce para não sobrepor.
     hook_alignment, hook_margin = (2, 300) if position == "top" else (8, 230)
+    if position == "split_line":   # o banner do gancho fica na facecam, acima da divisória
+        hook_alignment, hook_margin = 8, 160
 
     header = f"""[Script Info]
 Title: ViceScale Dynamic Subtitles
@@ -268,7 +327,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{template["font"]},{template["font_size"]},{base},&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,7,3,{alignment},60,60,{margin_v},1
+Style: Default,{template["font"]},{template["font_size"]},{base},&H000000FF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,{template.get("outline", 7)},{template.get("shadow", 3)},{alignment},60,60,{margin_v},1
 Style: Credit,{template["font"]},30,&H40FFFFFF,&H000000FF,&H80000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,7,36,36,36,1
 Style: Emph,{template["font"]},{int(template["font_size"] * 1.65)},{hex_to_ass(template.get("emphasis_color", template["highlight_color"]))},&H000000FF,&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,10,5,{alignment},40,40,{margin_v},1
 Style: Hook,{template["font"]},{96 if hook_big else 70},&H00FFFFFF,&H000000FF,{hex_to_ass(template["hook_bg"])},{hex_to_ass(template["hook_bg"])},1,0,0,0,100,100,0,0,3,18,0,{hook_alignment},80,80,{hook_margin},1
@@ -325,13 +384,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return output_path
 
 
-def generate_hook_ass(hook_text: str, output_path: str, template: dict, duration_s: float) -> str:
+def generate_hook_ass(
+    hook_text: str, output_path: str, template: dict, duration_s: float, two_lines: bool = False,
+) -> str:
     """Texto GRANDE do cold open (1-3s iniciais): caixa alta, centralizado no
-    terço superior, entra com zoom elástico e treme levemente no fim."""
+    terço superior, entra com zoom elástico e treme levemente no fim.
+    `two_lines` (retenção): headline sempre em 2 linhas equilibradas (a partir de 3 palavras)."""
     hook = _clean_word(hook_text, uppercase=True)
     words = hook.split()
     # quebra em 2 linhas equilibradas para caber gigante em 1080px
-    if len(words) > 3:
+    if len(words) > (2 if two_lines else 3):
         mid = (len(words) + 1) // 2
         hook = " ".join(words[:mid]) + r"\N" + " ".join(words[mid:])
     color = hex_to_ass(template.get("emphasis_color", template["highlight_color"]))

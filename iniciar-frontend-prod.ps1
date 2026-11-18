@@ -1,4 +1,4 @@
-# Frontend (Next.js) em modo PRODUÇÃO, sem janela e sem sincronização contínua.
+﻿# Frontend (Next.js) em modo PRODUÇÃO, sem janela e sem sincronização contínua.
 # Usado pelo modo sem cliques (vicescale-silencioso.ps1). Para desenvolver o painel,
 # continue usando iniciar-frontend.ps1 (modo dev com sincronização a cada 3 s).
 #
@@ -45,13 +45,19 @@ try {
     $built = -not $stale
     if ($stale) {
         Log "npm run build"
+        # Com $ErrorActionPreference=Stop, o stderr do npm vira exceção e o script morria
+        # sem chegar ao plano B (modo dev): relaxa só durante o build.
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         npm run build *>> $log
         $built = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = $prevEap
         if (-not $built) { Log "AVISO: build de produção falhou (veja acima); caindo para o modo dev" }
     }
 
     if ($built) {
         Log "iniciando (produção) em http://localhost:3000"
+        $ErrorActionPreference = "Continue"
         npm run start -- -p 3000 *>> $log
     } else {
         # Plano B: o modo dev (o mesmo de iniciar-frontend.ps1) tolera o que o build recusa,
@@ -67,6 +73,7 @@ try {
             } -ArgumentList $src, $dst
         }
         Log "iniciando (dev) em http://localhost:3000"
+        $ErrorActionPreference = "Continue"
         try { npm run dev *>> $log }
         finally { if ($sync) { Stop-Job $sync -ErrorAction SilentlyContinue; Remove-Job $sync -Force -ErrorAction SilentlyContinue } }
     }

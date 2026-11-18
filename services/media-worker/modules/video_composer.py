@@ -200,12 +200,20 @@ def _finish_chain(
     raw = end_time_s - start_time_s
     p = polish or Polish(keep=None, punch_amount=0, master_audio=False, fade_s=0)
     out = p.out_duration(raw)
-    sel = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in p.keep) if p.keep else None
+    sel = bool(p.keep)
 
+    # Cortes de fala: trim/atrim por trecho + PTS-STARTPTS + concat (sincronia
+    # exata, sem a deriva de select/aselect em trechos longos).
+    pre = ""
     v = [f"[{composed_label}]"]
-    steps: list[str] = []
     if sel:
-        steps.append(f"select='{sel}',setpts=N/FRAME_RATE/TB")
+        n = len(p.keep)
+        pre = f"[{composed_label}]split={n}" + "".join(f"[ks{i}]" for i in range(n)) + ";"
+        pre += "".join(f"[ks{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS[kt{i}];"
+                       for i, (a, b) in enumerate(p.keep))
+        pre += "".join(f"[kt{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[kcut];"
+        v = ["[kcut]"]
+    steps: list[str] = []
     if p.dynamic is not None:
         from modules import dynamic_editor
 
@@ -222,21 +230,28 @@ def _finish_chain(
         steps.append(f"fade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2")
     elif p.fade_s > 0 and not p.dynamic.cfg["loop"]:   # com loop, o fim emenda no 1º quadro (sem preto)
         steps.append(f"fade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2")
-    video =(v[0] + ",".join(steps) + "[polished];") if steps else ""
-    tail_label = "polished" if steps else composed_label
+    video = pre + ((v[0] + ",".join(steps) + "[polished];") if steps else "")
+    tail_label = "polished" if steps else (v[0].strip("[]"))
 
     if p.audio_path:
         audio = f"[{p.audio_index}:a]anull[final_a]"
         return f"{video}{_video_tail(tail_label, ass_escaped, out, progress_color, p.dynamic)};{audio}", out
 
-    a = [f"atrim=start={start_time_s}:end={end_time_s}", "asetpts=PTS-STARTPTS"]
+    a_pre = f"[0:a]atrim=start={start_time_s}:end={end_time_s},asetpts=PTS-STARTPTS"
     if sel:
-        a += [f"aselect='{sel}'", "asetpts=N/SR/TB"]
+        n = len(p.keep)
+        a_pre += f",asplit={n}" + "".join(f"[as{i}]" for i in range(n)) + ";"
+        a_pre += "".join(f"[as{i}]atrim=start={a0:.3f}:end={b0:.3f},asetpts=PTS-STARTPTS[at{i}];"
+                         for i, (a0, b0) in enumerate(p.keep))
+        a_pre += "".join(f"[at{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[acut];[acut]"
+    else:
+        a_pre += ","
+    a: list[str] = []
     if p.master_audio:
         a.append(AUDIO_MASTER)
     if p.fade_s > 0:
         a += [f"afade=t=in:st=0:d={p.fade_s}", f"afade=t=out:st={max(out - 0.2, 0):.3f}:d=0.2"]
-    audio = f"[0:a]{','.join(a)}[final_a]"
+    audio = f"{a_pre}{','.join(a) or 'anull'}[final_a]"
 
     return f"{video}{_video_tail(tail_label, ass_escaped, out, progress_color)};{audio}", out
 
@@ -309,6 +324,95 @@ def render_split_screen(
         f"[top][bottom]vstack=inputs=2[stacked];"
     )
     extra = ["-stream_loop", "-1", "-ss", f"{_random_offset(broll_video_path, duration_s):.2f}", "-i", broll_video_path]
+    inputs = _inputs(main_video_path, polish, extra)
+    tail, out = _finish_chain("stacked", start_time_s, end_time_s, polish, _escape_ass_path(ass_subtitle_path), progress_color)
+    _encode(inputs, compose + tail, out, output_path, polish)
+    return RenderResult(output_path=output_path, duration_s=out)
+
+
+PUNCH_IN_S = 0.08    # entrada rápida do punch-in
+PUNCH_OUT_S = 0.25   # saída suave
+
+
+def _region_zoom_filter(width: int, height: int, windows: list[tuple[float, float, float]], anchor_y: float) -> str:
+    """zoompan de UMA região do split: punch-in de `factor` (1,12-1,22) em cada janela
+    (t0, t1, factor), com entrada de 0,08 s e saída de 0,25 s. `t` = tempo do trecho original."""
+    if not windows:
+        return "null"
+    t = f"(on/{TARGET_FPS})"
+    terms = "".join(
+        f"+{factor - 1:.3f}*between({t},{t0:.3f},{t1:.3f})"
+        f"*min(min(({t}-{t0:.3f})/{PUNCH_IN_S},1),({t1:.3f}-{t})/{PUNCH_OUT_S})"
+        for t0, t1, factor in windows
+    )
+    return (
+        f"zoompan=z='1{terms}':x='iw/2-(iw/zoom/2)':y='ih*{anchor_y:.2f}-(ih/zoom)*{anchor_y:.2f}':"
+        f"d=1:s={width}x{height}:fps={TARGET_FPS}"
+    )
+
+
+def render_retention_stack(
+    main_video_path: str,
+    start_time_s: float,
+    end_time_s: float,
+    ass_subtitle_path: str,
+    output_path: str,
+    *,
+    cam_rect: tuple[int, int, int, int] | None = None,
+    game_crop: str | None = None,
+    broll_path: str | None = None,
+    punch_windows: list[tuple[float, float, str, float]] | None = None,
+    cam_ratio: float = 0.40,
+    border_px: int = 4,
+    progress_color: str | None = None,
+    polish: Polish | None = None,
+) -> RenderResult:
+    """Split da Engenharia de Retenção: FACECAM no topo (40%) e GAMEPLAY embaixo (60%),
+    separados só por uma borda de `border_px` (sem tarja central) e com a legenda na linha divisória.
+
+    - `cam_rect` (x, y, w, h): webcam sobreposta ao jogo no vídeo original; `game_crop` é a
+      expressão `crop=...` que segue a ação (face_tracker.build_ffmpeg_crop_expression).
+    - sem `cam_rect`/`game_crop`: o próprio vídeo é a facecam e `broll_path` é o gameplay (em loop).
+    - `punch_windows` (t0, t1, "face"|"game", factor): punch-in por região, em tempo do trecho original.
+    """
+    if bool(game_crop) == bool(broll_path):
+        raise RenderError("render_retention_stack: informe game_crop (jogo no próprio vídeo) OU broll_path")
+    top_h = int(TARGET_HEIGHT * cam_ratio) // 2 * 2
+    bot_h = TARGET_HEIGHT - top_h
+    wins = punch_windows or []
+    face_w = [(a, b, f) for a, b, r, f in wins if r == "face"]
+    game_w = [(a, b, f) for a, b, r, f in wins if r == "game"]
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+    scale_top = (f"scale={TARGET_WIDTH}:{top_h}:force_original_aspect_ratio=increase,"
+                 f"crop={TARGET_WIDTH}:{top_h},fps={TARGET_FPS}")
+    scale_bot = (f"scale={TARGET_WIDTH}:{bot_h}:force_original_aspect_ratio=increase,"
+                 f"crop={TARGET_WIDTH}:{bot_h},fps={TARGET_FPS}")
+    trim = f"trim=start={start_time_s}:end={end_time_s},setpts=PTS-STARTPTS"
+    if game_crop:
+        if not cam_rect:
+            raise RenderError("render_retention_stack: game_crop exige cam_rect")
+        cx, cy, cw, ch = cam_rect
+        compose = (
+            f"[0:v]{trim},split=2[a][b];"
+            f"[a]crop={cw // 2 * 2}:{ch // 2 * 2}:{cx}:{cy},{scale_top}[top0];"
+            f"[b]{game_crop},{scale_bot}[bot0];"
+        )
+        extra: list[str] | None = None
+    else:
+        compose = (
+            f"[0:v]{trim},{scale_top}[top0];"
+            f"[1:v]{scale_bot},setpts=PTS-STARTPTS,trim=duration={end_time_s - start_time_s}[bot0];"
+        )
+        extra = ["-stream_loop", "-1", "-ss", f"{_random_offset(broll_path, end_time_s - start_time_s):.2f}",
+                 "-i", broll_path]
+    compose += (
+        # rosto: âncora no terço superior (não corta testa); jogo: centro
+        f"[top0]{_region_zoom_filter(TARGET_WIDTH, top_h, face_w, 0.35)}[top];"
+        f"[bot0]{_region_zoom_filter(TARGET_WIDTH, bot_h, game_w, 0.50)}[bot];"
+        f"[top][bot]vstack=inputs=2,"
+        f"drawbox=x=0:y={top_h - border_px // 2}:w={TARGET_WIDTH}:h={border_px}:color=white@0.9:t=fill[stacked];"
+    )
     inputs = _inputs(main_video_path, polish, extra)
     tail, out = _finish_chain("stacked", start_time_s, end_time_s, polish, _escape_ass_path(ass_subtitle_path), progress_color)
     _encode(inputs, compose + tail, out, output_path, polish)

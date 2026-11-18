@@ -278,20 +278,31 @@ def _render_segment_core(
         scene = _RENDER_CACHE.get(key) or face_tracker.analyze_scene(src, start_time, end_time)
         _RENDER_CACHE[key] = scene
 
+    # Retenção: split 40% facecam / 60% gameplay só existe com webcam sobreposta ao jogo
+    # ou no layout split_screen; nos demais, o punch-in vira zoom do quadro inteiro.
+    stack_cam = scene is not None and scene.kind == "screen_with_webcam" and bool(
+        scene.webcam and scene.activity_track and scene.full_track)
+    stack_mode = bool(template.get("retention_split")) and (layout_mode == "split_screen" or stack_cam)
+    dyn_cfg = dynamic_editor.adapt_for_layout(dyn_cfg, stack_mode)
+    if template.get("retention_split") and not stack_mode and template.get("position") == "split_line":
+        template = {**template, "position": "lower_safe"}   # sem divisória, a legenda vai para a safe zone inferior
+    keep_kw = _keep_kwargs(dyn_cfg)
+
     # Corta pausas mortas, mas preserva a ação do jogo quando ninguém fala e as
     # pausas com som relevante (risada/reação acima do piso de ruído + 10 dB).
     audible = retention.audible_gaps(download_result.audio_path, start_time, end_time) \
         if download_result.audio_path and os.path.exists(download_result.audio_path) else []
     keep = retention.keep_intervals(
         words_json, start_time, end_time, activity=scene.activity if scene else None,
-        max_pause=dyn_cfg["max_pause"], pad=dyn_cfg["pad"], audible=audible,
+        max_pause=dyn_cfg["max_pause"], pad=dyn_cfg["pad"], audible=audible, **keep_kw,
     )
     if keep_pauses:
         # Vídeo com pouca fala (trailer, gameplay): as "pausas" são a própria ação.
         keep = [(0.0, round(clip_len, 3))]
     if not long_form and retention.kept_duration(keep) > SHORT_BODY_MAX:
         # Pausas com ação na tela estouraram o limite: mantém só a fala.
-        keep = retention.keep_intervals(words_json, start_time, end_time, max_pause=dyn_cfg["max_pause"], pad=dyn_cfg["pad"])
+        keep = retention.keep_intervals(words_json, start_time, end_time, max_pause=dyn_cfg["max_pause"],
+                                        pad=dyn_cfg["pad"], **keep_kw)
     # Fora: tela preta, tela congelada e frases de vinheta/abertura/patrocínio.
     junk = retention.junk_intervals(src, start_time, end_time, words_json)
     if junk:
@@ -382,13 +393,17 @@ def _render_segment_core(
         if tb - ta >= 0.8:
             teaser_hint = (ta, tb)
     display_title = hook_text or ""   # Dark Tech: título condensado no topo (antes do cold open limpar o hook)
+    # Impactos na tela (salto brusco de movimento) -> punch-in no gameplay e boom (só no split 40/60).
+    impacts_out = [retention.map_time(t, keep) for t in retention.impact_times(scene.activity)] \
+        if stack_mode and scene is not None and scene.activity else []
     plan, words, dyn_audio = dynamic_editor.build_plan(
         words, peaks_out, out_len, dyn_cfg, audio.path, os.path.join(out_dir, f"{name}_dyn"),
         seed=abs(hash((clip_id, name))) % 10_000, long_form=long_form, emoji_y=emoji_y,
-        teaser_hint=teaser_hint,
+        teaser_hint=teaser_hint, impacts_out=impacts_out,
     )
     caption_words = dynamic_editor.ramp_words(caption_words, plan.ramps)
-    emphasis = _caption_emphasis(caption_words, plan.events)
+    # Retenção: a legenda é só o karaokê de 2-3 palavras; palavra gigante solta quebraria o bloco.
+    emphasis = _caption_emphasis(caption_words, plan.events) if dyn_cfg.get("giant_captions", True) else {}
     polish.dynamic = plan
     polish.audio_path = dyn_audio
     polish.intermediate = bool(plan.teaser or plan.cfg["loop"])
@@ -398,6 +413,7 @@ def _render_segment_core(
         # O gancho vira texto GRANDE no cold open; o banner normal sai do corte.
         hook_ass = subtitle_engine.generate_hook_ass(
             hook_text, os.path.join(out_dir, f"{name}_hook.ass"), template, plan.teaser[1] - plan.teaser[0],
+            two_lines=bool(template.get("hook_two_lines")),
         )
         hook_text = ""
     ass_kw = {"emphasis": emphasis, "hook_big": dyn_cfg["hook_big"], "tilt": dyn_cfg["name"] == "insane"}
@@ -446,6 +462,32 @@ def _render_segment_core(
         )
         if pod:
             return pod
+
+    if stack_mode:
+        # Engenharia de Retenção: facecam 40% em cima, gameplay 60% embaixo, borda de 4 px,
+        # legenda karaokê na divisória e punch-in (112-122%) por região, em tempo do trecho original.
+        subtitle_engine.generate_ass_subtitles(
+            caption_words, ass_path, template, hook_text, position=None, credit_text=credit_on_screen, **ass_kw)
+        windows = []
+        for p in plan.region_punches:
+            t0 = retention.unmap_time(p["t0"], keep)
+            windows.append((t0, t0 + (p["t1"] - p["t0"]), p["region"], p["factor"]))
+        report_progress(clip_id, status="rendering_ffmpeg", progress_pct=pct[1])
+        stack_kw = dict(
+            punch_windows=windows, cam_ratio=float(template.get("split_ratio", 0.40)),
+            border_px=int(template.get("split_border", 4)), progress_color=progress_color, polish=polish,
+        )
+        if layout_mode == "split_screen":
+            video_composer.render_retention_stack(
+                src, start_time, end_time, ass_path, output_path, broll_path=broll_picker.pick(), **stack_kw)
+        else:
+            cam = scene.webcam
+            video_composer.render_retention_stack(
+                src, start_time, end_time, ass_path, output_path, cam_rect=(cam.x, cam.y, cam.w, cam.h),
+                game_crop=face_tracker.build_ffmpeg_crop_expression(scene.activity_track), **stack_kw)
+        info["timeline"] = [{"t": 0.0, "view": "Facecam 40% + Gameplay 60%"}]
+        info["interrupts"] = len(plan.region_punches)
+        return output_path, info
 
     if layout_mode == "split_screen":
         # Padrão no split: legenda na divisória entre os vídeos, salvo escolha explícita.
@@ -654,6 +696,11 @@ def _render_dark_tech(
     info["broll_shots"] = sorted({p[1].id for p in pieces if p[1] is not None})
     info["style"] = "dark_tech"
     return output_path, info
+
+
+def _keep_kwargs(cfg: dict) -> dict:
+    """Folgas do corte de pausas que o preset define (retenção: pausa <= 0,15 s); os demais usam o padrão."""
+    return {k: cfg[k] for k in ("merge_gap", "pre_pad", "post_pad") if k in cfg}
 
 
 def _caption_emphasis(caption_words: list[dict], events: list[dict]) -> dict[int, int]:
