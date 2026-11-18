@@ -11,6 +11,8 @@ PC do Yan (navegador) ── Tailscale ──► PC do Renan :3000 (painel) ─�
 O painel já fala com o Supabase (nuvem) direto do navegador, e os uploads/ViceScrap passam pelo proxy
 `/api/worker/*` do próprio painel, então **não precisa instalar nada além do Tailscale** no PC do Yan.
 
+> **Passo a passo para o Yan:** [ONBOARDING-YAN.md](ONBOARDING-YAN.md). Este arquivo é o lado do Renan.
+
 ## Passo a passo
 
 ### 1. Renan (uma vez)
