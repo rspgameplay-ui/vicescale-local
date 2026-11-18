@@ -55,6 +55,33 @@ def test_snap_window_never_cuts_a_sentence_in_half():
     assert tasks._snap_window([], 1.0, 2.0, 60) == (1.0, 2.0)
 
 
+def _speech(n_sentences: int, sentence_s: float = 4.0, gap_s: float = 1.0) -> list[dict]:
+    words, t = [], 0.0
+    for i in range(n_sentences):
+        words.append(_word(f"frase{i}", int(t * 1000), int((t + sentence_s - 0.3) * 1000)))
+        words.append(_word("fim.", int((t + sentence_s - 0.3) * 1000), int((t + sentence_s) * 1000)))
+        t += sentence_s + gap_s
+    return words
+
+
+def test_expand_window_grows_by_whole_sentences_using_real_ratio():
+    words = _speech(30)                                   # frases de 4s a cada 5s
+    # janela de 33s que rendeu só 23.6s (aproveitamento ~0.72) precisa crescer
+    grown = tasks._expand_window_for_min(words, 20.0, 53.0, out_len=23.6, duration=200.0)
+    assert grown is not None
+    start, end = grown
+    assert start <= 20.0 and end >= 53.0
+    assert (end - start) * (23.6 / 33.0) >= tasks.MIN_ACCEPTABLE_OUT   # projeção passa de 30s
+    _, ends = tasks._sentence_bounds(words)
+    assert any(abs(end - 0.4 - e) < 1e-6 for e in ends)               # termina no fim de frase
+
+
+def test_expand_window_respects_video_end_and_gives_up_when_nothing_left():
+    words = _speech(4)                                    # vídeo de ~20s: não há mais o que ganhar
+    assert tasks._expand_window_for_min(words, 0.0, 20.0, out_len=10.0, duration=20.0) is None
+    assert tasks._expand_window_for_min([], 0.0, 20.0, out_len=10.0, duration=20.0) is None
+
+
 def test_overlap_ratio_is_relative_to_the_shorter_window():
     assert tasks._overlap_ratio((0, 10), (5, 30)) == pytest.approx(0.5)
     assert tasks._overlap_ratio((0, 10), (10, 20)) == 0

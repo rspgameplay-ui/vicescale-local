@@ -744,11 +744,27 @@ def _render_auto_clip(
         report_progress(clip_id, status="rendering_ffmpeg", progress_pct=82)
         video_composer.concat_with_crossfade(parts, final_path)
     else:
-        rendered, info = _render_segment(
-            clip_id, download_result, words_json, start_time, end_time, hook_text,
-            layout_mode, template, broll_picker, clip_dir, "segment",
-            long_form=bool(segments), keep_pauses=keep_pauses, teaser_abs=teaser_abs,
-        )
+        attempt = 0
+        while True:
+            rendered, info = _render_segment(
+                clip_id, download_result, words_json, start_time, end_time, hook_text,
+                layout_mode, template, broll_picker, clip_dir, "segment",
+                long_form=bool(segments), keep_pauses=keep_pauses, teaser_abs=teaser_abs,
+            )
+            # A estimativa de duração da seleção não vê tudo que o render corta (silêncios
+            # mais agressivos, vinhetas, retakes). Se o corte saiu curto, amplia a janela
+            # por frases inteiras, pela taxa real de aproveitamento, e renderiza de novo.
+            grown = None
+            if words_json and info["duration_out"] < MIN_ACCEPTABLE_OUT and attempt < MAX_EXPAND_RETRIES:
+                grown = _expand_window_for_min(
+                    words_json, start_time, end_time, info["duration_out"], download_result.duration,
+                )
+            if grown is None:
+                break
+            attempt += 1
+            print(f"[auto-expand] {info['duration_out']:.1f}s < {MIN_ACCEPTABLE_OUT:.0f}s: "
+                  f"janela {start_time:.1f}-{end_time:.1f} -> {grown[0]:.1f}-{grown[1]:.1f} (tentativa {attempt})")
+            start_time, end_time = grown
         infos.append(info)
         os.replace(rendered, final_path)
 
@@ -907,6 +923,39 @@ SHORT_MIN_OUT = 30.0     # duração FINAL mínima (depois de cortar silêncios)
 SHORT_MAX_OUT = 170.0    # teto do Short (< 3 min com margem); o arco decide a duração
 SHORT_BODY_MAX = 172.0   # rede de segurança: corpo + cold open sempre < 3 min
 MIN_ACCEPTABLE_OUT = 30.0
+SELECT_MARGIN = 1.2      # folga na seleção: o render corta mais silêncio que a estimativa
+MAX_EXPAND_RETRIES = 3   # re-renders automáticos quando o corte sai abaixo do mínimo
+EXPAND_TARGET_MARGIN = 1.15
+
+
+def _expand_window_for_min(
+    words: list[dict], start: float, end: float, out_len: float, duration: float,
+    target: float = MIN_ACCEPTABLE_OUT,
+) -> tuple[float, float] | None:
+    """Amplia (início, fim) por frases inteiras até a duração final esperada passar
+    do mínimo. Usa a taxa REAL de aproveitamento medida no render (saída/bruto) em
+    vez da estimativa. Devolve None se não há mais frases para ganhar."""
+    raw = end - start
+    if raw <= 0 or not words:
+        return None
+    ratio = max(out_len / raw, 0.3)
+    need_raw = min(target * EXPAND_TARGET_MARGIN / ratio, SHORT_MAX_OUT / ratio)
+    starts, ends = _sentence_bounds(words)
+    new_start, new_end = start, end
+    grow_back = False                        # primeiro pega a conclusão, depois o contexto
+    while new_end - new_start < need_raw:
+        prev_s = [s for s in starts if s < new_start - 0.2]
+        next_e = [e for e in ends if e > new_end + 0.2 and (not duration or e + 0.4 <= duration)]
+        if not prev_s and not next_e:
+            break
+        if (grow_back and prev_s) or not next_e:
+            new_start = max(0.0, max(prev_s) - 0.15)
+        else:
+            new_end = min(next_e) + 0.4
+        grow_back = not grow_back
+    if new_start >= start and new_end <= end:
+        return None
+    return new_start, new_end
 
 
 def _final_len(words: list[dict], start: float, end: float) -> float:
@@ -926,7 +975,7 @@ def _fit_narrative_window(words: list[dict], start: float, end: float, duration:
     out = _final_len(words, start, end)
     grow_back = False                       # começa pegando a conclusão (payoff), depois o setup
     guard = 0
-    while out < SHORT_MIN_OUT and guard < 200:
+    while out < SHORT_MIN_OUT * SELECT_MARGIN and guard < 200:
         guard += 1
         prev_s = [s for s in starts if s < start - 0.2]
         next_e = [e for e in ends if e > end + 0.2]
