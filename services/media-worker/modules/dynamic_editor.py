@@ -107,7 +107,38 @@ INTENSITIES["fasttrack"] = {
     "ramps": 0, "cold_open": False, "loop": True,
     "hook_zoom": 0.15, "hook_big": True,
 }
+# Engenharia de Retenção (5 camadas): 1) cold open com o pico do FINAL do corte e
+# loop de volta ao gancho; 2) pausas <= 0,15 s e um estímulo visual a cada 2-3 s;
+# 3) split 40% facecam / 60% gameplay com punch-in de 112-122% por região;
+# 4) legenda karaokê (template gta_retencao); 5) riser/sub-bass/pop. Sem flash,
+# ramp, shake nem música (copyright). Fora do split 40/60 (rosto em tela cheia,
+# só gameplay) o punch-in vira zoom do quadro inteiro (ver adapt_for_layout).
+INTENSITIES["retencao"] = {
+    **INTENSITIES["dynamic"], "label": "Retenção (5 camadas)",
+    # Entre duas falas sobram pre_pad + post_pad = 0,13 s (<= 0,15 s); post_pad >= 0,05 s
+    # protege o fim das vogais (o Whisper costuma fechar a palavra um pouco cedo).
+    "max_pause": 0.15, "pad": 0.05, "merge_gap": 0.15, "pre_pad": 0.05, "post_pad": 0.08,
+    "framing": False, "block": (2.0, 3.0), "zooms": (1.0,), "kenburns": 0.0,
+    "punch": 0.22, "shake_px": 0, "flash": 0.0, "flash_min_strength": 9, "transition_flash": 0.0,
+    "giant_words": 6, "giant_captions": False, "emoji_max": 0, "event_gap": 1.5,
+    "sfx": True, "sfx_on_cuts": False, "sfx_style": "retention",
+    "ramps": 0, "ramp_speed": 1.0, "beat_snap": False,
+    "cold_open": True, "cold_open_from": "end", "cold_open_len": (1.5, 2.5), "loop": True,
+    "hook_zoom": 0.0, "hook_big": True,
+    "grade": "vivid", "sharpen": 0.5, "vignette": False, "music": False,
+    "region_punch": True, "punch_range": (1.12, 1.22), "punch_hold": 0.55, "stimulus_gap": 3.0,
+    "alt_zooms": (1.0, 1.12, 1.0, 1.18, 1.0, 1.22),
+}
 DEFAULT_INTENSITY = "clean"   # sem cold open/ramp/flash: mantém a ordem e o contexto original da fala
+
+
+def adapt_for_layout(cfg: dict, stack: bool) -> dict:
+    """O punch-in por região só existe no split 40/60. Em qualquer outro layout
+    (rosto em tela cheia, só gameplay) a mesma troca de estímulo a cada 2-3 s
+    vem do zoom do quadro inteiro, alternando 100% e 112-122%."""
+    if not cfg.get("region_punch") or stack:
+        return cfg
+    return {**cfg, "region_punch": False, "framing": True, "zooms": cfg.get("alt_zooms", cfg["zooms"])}
 
 
 def resolve_intensity(name: str | None, overrides: dict | None = None) -> dict:
@@ -139,6 +170,10 @@ _SHOCK = {"absurdo", "absurda", "insano", "insana", "impossível", "surreal", "b
 _FUNNY = {"kkk", "kkkk", "kkkkk", "haha", "hahaha", "rindo", "engraçado"}
 _CARS = {"carro", "carros", "moto", "lamborghini", "ferrari", "corrida", "carrão"}
 _GUNS = {"arma", "armas", "tiro", "tiros", "fuzil", "pistola", "polícia", "policia", "assalto", "roubo"}
+# Sound design da retenção: a polícia pede riser de tensão ANTES de aparecer; batida/queda/explosão pedem sub-bass.
+_POLICE = {"polícia", "policia", "policial", "policiais", "viatura", "viaturas", "sirene", "perseguição", "perseguicao"}
+_IMPACT = {"bateu", "bati", "batida", "bateram", "colisão", "colisao", "colidiu", "capotou", "capotei", "explodiu",
+           "explosão", "explosao", "explodir", "crash", "atropelou", "caiu", "despencou", "voou", "tiro", "tiros"}
 _STOP = {"que", "de", "da", "do", "e", "o", "a", "os", "as", "um", "uma", "pra", "para", "com", "no", "na",
          "é", "foi", "ser", "tem", "isso", "esse", "essa", "mas", "se", "eu", "você", "ele", "ela", "não", "sim"}
 
@@ -329,6 +364,8 @@ class DynamicPlan:
     sfx_events: list[dict] = field(default_factory=list)
     emoji_overlays: list[dict] = field(default_factory=list)                   # {png, t0, t1, y}
     teaser: tuple[float, float] | None = None          # cold open (tempo final)
+    # Punch-in por região do split 40/60: {t0, t1, region: "face"|"game", factor, why} (tempo final)
+    region_punches: list[dict] = field(default_factory=list)
     music_path: str | None = None
     lut_path: str | None = None
     overlay_input_index: int = 0
@@ -346,6 +383,8 @@ class DynamicPlan:
             "beats_used": len(self.beats),
             "sfx": len(self.sfx_events),
             "cold_open": list(self.teaser) if self.teaser else None,
+            "region_punches": [{"t": round(p["t0"], 2), "region": p["region"], "factor": p["factor"]}
+                               for p in self.region_punches],
             "loop": bool(self.cfg["loop"]),
             "music": os.path.basename(self.music_path) if self.music_path else None,
         }
@@ -426,6 +465,86 @@ def plan_teaser(events: list[dict], words: list[dict], peaks: list[float], out_l
     return (round(max(a, 0.0), 3), round(b, 3)) if b - a >= 1.0 else None
 
 
+def plan_teaser_end(
+    words: list[dict], peaks: list[float], events: list[dict], out_len: float,
+    length: tuple[float, float] = (1.5, 2.5),
+) -> tuple[float, float] | None:
+    """Cold open da retenção: o maior pico emocional (grito, susto, risada, batida)
+    da PARTE FINAL do corte, 1,5-2,5 s, aberto em fronteira de palavra. Esse trecho
+    vai para os primeiros 2 s e o corte volta ao início da narrativa (whoosh/impacto)."""
+    lo, hi = length
+    if out_len < 12 or not words:
+        return None
+    tail_from = out_len * 0.55
+    last = out_len - 0.8
+    pool = [t for t in peaks if tail_from <= t <= last]
+    pool += [e["t"] for e in events if e["strength"] >= 2 and tail_from <= e["t"] <= last]
+    if not pool:
+        return None
+    # vários picos juntos = grito/risada longa: é o momento de mais energia; no empate, o PRIMEIRO
+    # pico do grupo, para o cold open pegar o grito inteiro e não só o final dele
+    p = max(pool, key=lambda t: (sum(abs(t - q) < 1.5 for q in peaks), -t))
+    before = [w for w in words if w["start_ms"] / 1000 <= p - 0.2]
+    a = before[-1]["start_ms"] / 1000 - 0.05 if before and p - before[-1]["start_ms"] / 1000 < 1.0 else p - 0.2
+    a = max(a, 0.0)
+    ends = [w["end_ms"] / 1000 + 0.06 for w in words if a + lo <= w["end_ms"] / 1000 + 0.06 <= a + hi]
+    b = min(ends[0] if ends else a + (lo + hi) / 2, out_len - 0.3)
+    return (round(a, 3), round(b, 3)) if b - a >= lo - 0.2 else None
+
+
+def plan_region_punches(
+    words: list[dict], events: list[dict], peaks: list[float], impacts: list[float],
+    out_len: float, cfg: dict, seed: int = 0,
+) -> list[dict]:
+    """Punch-in de 112-122% POR REGIÃO do split 40/60 (tempo da linha do tempo final):
+
+    - facecam: expressão forte (pico de voz, ênfase forte);
+    - gameplay: impacto (palavra de batida/tiro/explosão ou salto brusco de movimento na tela);
+    - "ritmo": se passar mais de `stimulus_gap` s sem estímulo, entra um punch alternando
+      facecam/gameplay em início de palavra, então a imagem muda a cada 2-3 s."""
+    lo, hi = cfg["punch_range"]
+    hold, gap = cfg["punch_hold"], cfg["stimulus_gap"]
+    rnd = random.Random(seed)
+    starts = [w["start_ms"] / 1000 for w in words]
+    picks: list[dict] = []
+
+    def add(t: float, region: str, why: str) -> None:
+        if 0.2 <= t <= out_len - hold - 0.1 and all(abs(t - p["t"]) >= 1.0 for p in picks):
+            picks.append({"t": round(t, 3), "region": region, "why": why})
+
+    for e in events:
+        tok = _norm(e["word"])
+        if tok in _IMPACT or tok in _CARS or tok in _GUNS:
+            add(e["t"], "game", "impacto")
+        elif e["strength"] >= 2:
+            add(e["t"], "face", "expressão")
+    for t in impacts:
+        add(t, "game", "ação")
+    for t in peaks:
+        add(t, "face", "pico de voz")
+    picks.sort(key=lambda p: p["t"])
+
+    seq: list[dict] = []
+    cur, last_region = 0.0, "game"
+    for nxt in [*picks, {"t": out_len, "region": None}]:
+        while nxt["t"] - cur > gap:
+            t = _snap(cur + rnd.uniform(2.0, 2.8), starts, 0.4)
+            t = min(max(t, cur + 1.2), nxt["t"] - 0.6)
+            region = "face" if last_region == "game" else "game"
+            seq.append({"t": round(t, 3), "region": region, "why": "ritmo"})
+            last_region, cur = region, t
+        if nxt["region"]:
+            seq.append(nxt)
+            last_region, cur = nxt["region"], nxt["t"]
+
+    out = []
+    for p in seq:
+        factor = hi if p["why"] == "impacto" else lo + (hi - lo) * rnd.uniform(0.0, 0.6 if p["why"] == "ritmo" else 1.0)
+        out.append({"t0": p["t"], "t1": round(min(p["t"] + hold, out_len), 3), "region": p["region"],
+                    "factor": round(factor, 3), "why": p["why"]})
+    return out
+
+
 def build_plan(
     words_out: list[dict],
     peaks_out: list[float],
@@ -439,13 +558,14 @@ def build_plan(
     emoji_y: int = 1250,
     allow_teaser: bool = True,
     teaser_hint: tuple[float, float] | None = None,
+    impacts_out: list[float] | None = None,
 ) -> tuple[DynamicPlan, list[dict], str]:
     """Monta o plano e o áudio final (ramp + SFX + música).
 
     Retorna (plano, palavras na nova linha do tempo, caminho do WAV final)."""
     os.makedirs(work_dir, exist_ok=True)
     if long_form:   # vídeo longo: dinâmica mais contida, sem ramp, sem cold open
-        cfg = {**cfg, "ramps": 0, "cold_open": False, "loop": False,
+        cfg = {**cfg, "ramps": 0, "cold_open": False, "loop": False, "region_punch": False,
                "block": (4.0, 7.0), "giant_words": min(cfg["giant_words"], 6)}
 
     ramps = plan_ramps(words_out, out_len, cfg)
@@ -479,8 +599,26 @@ def build_plan(
     if cfg["transition_flash"] > 0:
         plan.flashes += [(c, cfg["transition_flash"], 0.08) for c in cuts]
 
+    if cfg.get("region_punch"):
+        impacts = [ramp_time(t, ramps) for t in (impacts_out or [])]
+        plan.region_punches = plan_region_punches(words, events, peaks, impacts, new_len, cfg, seed)
+
     # SFX: boom/ding nas ênfases, whoosh nos micro-cortes (insane), pop no emoji.
-    if cfg["sfx"]:
+    if cfg["sfx"] and cfg.get("sfx_style") == "retention":
+        # Retenção: riser de tensão que ESTOURA na palavra da polícia, sub-bass (boom) na
+        # batida/impacto e pop sutil nas demais palavras-chave.
+        for e in events:
+            tok = _norm(e["word"])
+            if tok in _POLICE:
+                plan.sfx_events.append({"t": e["t"], "kind": "riser", "gain_db": -16.0})
+            elif tok in _IMPACT or tok in _CARS:
+                plan.sfx_events.append({"t": e["t"], "kind": "boom", "gain_db": -11.0})
+            else:
+                plan.sfx_events.append({"t": e["t"], "kind": "pop", "gain_db": -21.0})
+        for p in plan.region_punches:
+            if p["why"] in ("impacto", "ação") and all(abs(p["t0"] - s["t"]) > 0.4 for s in plan.sfx_events):
+                plan.sfx_events.append({"t": p["t0"], "kind": "boom", "gain_db": -12.0})
+    elif cfg["sfx"]:
         rot = ("ding", "pop", "whoosh")
         for i, e in enumerate(events):
             kind = "boom" if e["strength"] >= 2 else rot[i % len(rot)]
@@ -491,7 +629,10 @@ def build_plan(
         for a, b, _ in ramps:
             plan.sfx_events.append({"t": ramp_time(b, ramps), "kind": "riser", "gain_db": -20.0})
 
-    if cfg["cold_open"] and allow_teaser:
+    if cfg["cold_open"] and allow_teaser and cfg.get("cold_open_from") == "end":
+        # Retenção: o pico emocional da parte final abre o vídeo (não a "frase de entrega").
+        plan.teaser = plan_teaser_end(words, peaks, events, new_len, cfg.get("cold_open_len", (1.5, 2.5)))
+    elif cfg["cold_open"] and allow_teaser:
         hint = None
         if teaser_hint:
             # Cold open = o começo da frase de ENTREGA do próprio corte (o
@@ -586,7 +727,7 @@ def zoom_expression(plan: DynamicPlan) -> str:
     expr = f"({base})*(1+{cfg['kenburns'] / max(plan.out_len, 1):.6f}*{T})"
     if cfg["hook_zoom"] > 0:
         expr += f"+{cfg['hook_zoom']:.3f}*{_pulse(T, 0.0, 1.1)}"
-    for e in _events(plan):
+    for e in ([] if cfg.get("region_punch") else _events(plan)):   # split 40/60: o punch é por região
         amt = cfg["punch"] * (1.0 if e["strength"] >= 2 else 0.6)
         # punch rápido: entra em 2 quadros e solta em ~0,35s
         expr += f"+{amt:.3f}*{_pulse(T, e['t'], 0.38)}"
@@ -615,15 +756,16 @@ def video_steps(plan: DynamicPlan) -> list[str]:
     steps: list[str] = []
     if plan.ramps:
         steps += [setpts_expr(plan.ramps), f"fps={FPS}"]
-    z = zoom_expression(plan)
-    steps.append(
-        f"zoompan=z='{z}':"
-        f"x='clip(iw/2-(iw/zoom/2){_shake(plan, 'x')},0,iw-iw/zoom)':"
-        # ancorado na altura do rosto: o zoom não corta testa nem queixo
-        f"y='clip(ih*{plan.cfg.get('zoom_anchor_y', 0.5):.3f}-(ih/zoom)*{plan.cfg.get('zoom_anchor_y', 0.5):.3f}"
-        f"{_shake(plan, 'y')},0,ih-ih/zoom)':"
-        f"d=1:s={W}x{H}:fps={FPS}"
-    )
+    if not plan.cfg.get("region_punch"):   # no split 40/60 o zoom já foi aplicado por região, antes do empilhamento
+        z = zoom_expression(plan)
+        steps.append(
+            f"zoompan=z='{z}':"
+            f"x='clip(iw/2-(iw/zoom/2){_shake(plan, 'x')},0,iw-iw/zoom)':"
+            # ancorado na altura do rosto: o zoom não corta testa nem queixo
+            f"y='clip(ih*{plan.cfg.get('zoom_anchor_y', 0.5):.3f}-(ih/zoom)*{plan.cfg.get('zoom_anchor_y', 0.5):.3f}"
+            f"{_shake(plan, 'y')},0,ih-ih/zoom)':"
+            f"d=1:s={W}x{H}:fps={FPS}"
+        )
     if plan.lut_path:
         steps.append(f"lut3d=file='{plan.lut_path}'")
     else:

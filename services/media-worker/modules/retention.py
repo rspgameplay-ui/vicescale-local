@@ -181,6 +181,7 @@ def keep_intervals(
     words: list[dict], start: float, end: float, activity: list[tuple[float, float]] | None = None,
     max_pause: float = MAX_PAUSE_S, pad: float = SPEECH_PAD_S,
     audible: list[tuple[float, float]] | None = None,
+    merge_gap: float = MERGE_GAP_S, pre_pad: float = PRE_PAD_S, post_pad: float = POST_PAD_S,
 ) -> list[tuple[float, float]]:
     """Intervalos (relativos ao início do corte) que FICAM no vídeo: a fala,
     sem pausas > 0,3s nem hesitações. Pausa na fala COM ação na tela (a
@@ -188,7 +189,10 @@ def keep_intervals(
     ação (loading, caminhada vazia, tela parada) é cortada.
 
     `max_pause`/`pad` menores = jump cuts mais agressivos (intensidade
-    dynamic/insane do dynamic_editor: tira até os respiros entre frases)."""
+    dynamic/insane do dynamic_editor: tira até os respiros entre frases).
+    `merge_gap` (pausa natural que nunca é cortada) e `pre_pad`/`post_pad` (folga
+    mínima antes/depois de cada fala) vêm do preset "retencao": entre duas falas
+    sobram no máximo pre_pad + post_pad de silêncio, sem engolir o fim das vogais."""
     SPEECH_PAD = pad
     ws = [w for w in words if start * 1000 <= w["start_ms"] < end * 1000 and not is_filler(w)]
     span = end - start
@@ -199,15 +203,15 @@ def keep_intervals(
     for w in ws:
         ws_ = w["start_ms"] / 1000 - start
         we_ = min(w["end_ms"], end * 1000) / 1000 - start
-        s = max(0.0, ws_ - max(SPEECH_PAD, PRE_PAD_S))
-        e = min(span, we_ + max(SPEECH_PAD, POST_PAD_S))
+        s = max(0.0, ws_ - max(SPEECH_PAD, pre_pad))
+        e = min(span, we_ + max(SPEECH_PAD, post_pad))
         if e <= s:
             continue
         gap = s - out[-1][1] if out else 0.0
         word_gap = ws_ - last_end if out else 0.0
         last_end = we_
         gap_ok = out and (
-            word_gap < MERGE_GAP_S  # fusão: pausa curta entre falas fica contínua
+            word_gap < merge_gap  # fusão: pausa curta entre falas fica contínua
             or gap <= max_pause - 2 * SPEECH_PAD or _has_action(activity, out[-1][1], s)
             # risada/reação audível na pausa (acima do piso de ruído): não corta
             or (gap <= PROTECT_GAP_MAX_S and _audible_ratio(audible, out[-1][1], s) >= 0.5)
@@ -217,6 +221,30 @@ def keep_intervals(
         else:
             out.append([s, e])
     return [(round(a, 3), round(b, 3)) for a, b in out if b - a > 0.05] or [(0.0, span)]
+
+
+IMPACT_HIGH = 0.06   # fração de pixels mudando que caracteriza um impacto (batida, explosão, tiro)
+IMPACT_QUIET = 0.03  # ...depois de um trecho mais calmo que isso
+
+
+def impact_times(
+    activity: list[tuple[float, float]] | None, min_gap: float = 2.0, quiet_window: float = 0.6,
+) -> list[float]:
+    """Instantes (tempo relativo ao corte) em que a tela passa de calma para
+    movimento brusco: batida de carro, explosão, tiro, queda. Só a borda de
+    subida conta, e dois impactos ficam separados por pelo menos `min_gap`."""
+    if not activity:
+        return []
+    out: list[float] = []
+    for i, (t, level) in enumerate(activity):
+        if level < IMPACT_HIGH:
+            continue
+        before = [lv for tt, lv in activity[:i] if t - quiet_window <= tt < t]
+        if before and max(before) >= IMPACT_QUIET:
+            continue   # já estava agitado: não é um impacto novo
+        if not out or t - out[-1] >= min_gap:
+            out.append(round(t, 3))
+    return out
 
 
 def map_time(t: float, intervals: list[tuple[float, float]]) -> float:

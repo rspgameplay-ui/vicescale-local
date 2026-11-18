@@ -1,11 +1,11 @@
 "use client";
 
-import { Flame, Rocket, Sparkles, Zap } from "lucide-react";
+import { Flame, Rocket, Sparkles, Target, Zap } from "lucide-react";
 
 import { INTENSITIES, type Intensity } from "@/lib/templates";
 import { cn } from "@/lib/utils";
 
-const ICONS: Record<Intensity, typeof Zap> = { clean: Sparkles, dynamic: Zap, insane: Flame, fasttrack: Rocket };
+const ICONS: Record<Intensity, typeof Zap> = { clean: Sparkles, dynamic: Zap, insane: Flame, fasttrack: Rocket, retencao: Target };
 
 /** Nível de edição dinâmica: jump cuts, ênfase (zoom/flash/SFX/emoji), speed ramp, cold open e loop. */
 export function IntensityPicker({
@@ -18,7 +18,7 @@ export function IntensityPicker({
   compact?: boolean;
 }) {
   return (
-    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+    <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
       {INTENSITIES.map((it) => {
         const Icon = ICONS[it.id];
         const active = value === it.id;
