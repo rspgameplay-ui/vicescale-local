@@ -41,7 +41,10 @@ Ok "Docker rodando"
 # 2. Containers (Redis, Ollama, Worker)
 Step "Serviços locais (Redis, IA, Worker)"
 Push-Location $Root
-docker compose up -d 2>&1 | Out-Null
+# Respeita o modo escolhido em C:\ViceScale\modo.txt ("nuvem" usa o compose da GPU na AWS; o resto = local).
+$modo = (Get-Content "C:\ViceScale\modo.txt" -ErrorAction SilentlyContinue | Select-Object -First 1)
+$compose = if ($modo -eq "nuvem") { "docker-compose.cloud.yml" } else { "docker-compose.yml" }
+docker compose -f $compose up -d 2>&1 | Out-Null
 Pop-Location
 if (-not (Wait-Until { Test-Http "http://127.0.0.1:8000/health" } 120 "worker")) {
     Fail "Worker não respondeu. Veja: docker logs vicescale_media_worker_api"

@@ -378,6 +378,10 @@ Na primeira execução o worker baixa os modelos do Whisper (`medium`) e do XTTS
 
 ---
 
+**Acesso de mais de uma pessoa (Renan + Yan).** O Yan usa o painel pelo navegador, via Tailscale, sem instalar o projeto. Passo a passo, permissões e limitações em [docs/ACESSO-REMOTO.md](docs/ACESSO-REMOTO.md); o PC do Renan se prepara com `compartilhar-acesso.ps1`.
+
+---
+
 ## 14. Scripts PowerShell
 
 | Script | O que faz |
