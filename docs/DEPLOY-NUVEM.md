@@ -127,6 +127,12 @@ Desfazer: `.\instalar-sem-cliques.ps1 -Desinstalar`.
 
 ## Pendências e riscos
 
+0. **Validado em 18/11/2026 na AWS real.** T4 com CUDA e NVENC, worker da EC2 conectado ao Redis do PC pelo Tailscale,
+   e o ciclo do autoscaler: com a EC2 parada, uma tarefa na fila `gpu` fez ele ligar a instância e o worker a executou
+   (`SUCCESS`). O spot respondeu `InsufficientInstanceCapacity` nas 2 primeiras tentativas (ele repete a cada 5 min
+   e na 3ª ligou), então a **partida pode demorar alguns minutos**. Faltou observar o desligamento por ociosidade (10 min
+   depois de 8 min aquecida) e um corte completo (Auto-Clipper) de ponta a ponta. O atalho "Abrir ViceScale"
+   (`ViceScale.ps1`) agora respeita `C:\ViceScale\modo.txt`; antes ele subia o compose local por cima da stack nuvem.
 1. **Não rodado de ponta a ponta.** As rotas `/uploads` e `/masters` foram testadas contra a API real
    (arquivos de 6 MB idênticos, 401 sem segredo, path traversal barrado), e a lógica do autoscaler com EC2 e
    Redis simulados. Faltam: a AWS real, o boot do worker na T4, o Windows (instalador, tarefa, serviço ngrok).

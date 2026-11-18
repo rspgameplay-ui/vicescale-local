@@ -54,7 +54,8 @@ services:
     ports:
       # 8000: o ngrok (no host) entrega o dispatch-job do Supabase aqui; o IP Tailscale
       # é por onde a GPU busca uploads e devolve masters (com o segredo do worker).
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+      - "${TAILSCALE_IP}:8000:8000"
     volumes:
       # Código montado da cópia local: mudar Python = só reiniciar (rebuild-worker.ps1 -Nuvem).
       - ${VICESCALE_WORKER_DIR:-C:/ViceScale/build/media-worker}:/app
