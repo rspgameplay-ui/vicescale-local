@@ -1,8 +1,8 @@
-# Segredos locais
+# Local secrets & environment files
 .env
-.env.local
-.env.cloud
-.env.gpu
+.env.*
+!.env.example
+!.env.*.example
 *.env
 
 # Node / Next.js
@@ -13,6 +13,7 @@ out/
 # Python
 __pycache__/
 *.pyc
+*.pyo
 .venv/
 venv/
 
@@ -20,23 +21,43 @@ venv/
 supabase/.branches
 supabase/.temp
 
-# Sessões logadas das redes sociais (equivalem a senhas)
+# Social media browser sessions (equivalent to passwords)
 services/media-worker/browser_sessions/
+*cookies*.txt
 
-# Mídia temporária / artefatos de render
+# Temporary media, transcripts, and render artifacts
 services/media-worker/tmp/
+output/
+renders/
+temp/
+tmp/
 *.mp4
+*.mov
+*.mkv
+*.avi
+*.mp3
 *.wav
+*.m4a
+*.srt
+*.vtt
 *.ass
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Heavy local model directories
+models/
+checkpoints/
+weights/
 
 # OS
 .DS_Store
 Thumbs.db
 
-# Build/cache
+# Build / cache / logs
 *.tsbuildinfo
 *.log
-
-# Caches de ferramentas
 .ruff_cache/
 .pytest_cache/
